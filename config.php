@@ -11,6 +11,6 @@ define('FUEL_FIELD', 'field1');
 
 // Render FastAPI ML Service Configuration
 // Paste your Render URL (no trailing slash, e.g. https://ifuelmo-ml-api.onrender.com)
-define('ML_API_URL', '');
-define('ML_API_KEY', '');
+define('ML_API_URL', 'https://ifuelmo-ml-api.onrender.com');
+define('ML_API_KEY', 'ML_API_KEY');
 ?>
