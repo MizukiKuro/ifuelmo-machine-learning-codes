@@ -1,0 +1,388 @@
+"""
+iFuelMo Machine Learning API (FastAPI) — Ready for Render Free Tier
+
+Models implemented:
+  1. Random Forest Regressor  -> POST /predict/consumption
+  2. Isolation Forest         -> POST /detect/anomaly
+  3. ARIMA (+ online market)  -> POST /predict/price-trend
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
+from statsmodels.tsa.arima.model import ARIMA
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("ifuelmo-ml-api")
+
+ML_API_KEY = os.getenv("ML_API_KEY", "").strip()
+
+app = FastAPI(
+    title="iFuelMo ML API",
+    version="1.0.0",
+    description="Random Forest, Isolation Forest, and ARIMA endpoints for iFuelMo",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+def verify_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """Require X-API-Key when ML_API_KEY env var is configured."""
+    if not ML_API_KEY:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key.strip(), ML_API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+
+# ------------------------------------------------------------
+# Schemas
+# ------------------------------------------------------------
+class ConsumptionSample(BaseModel):
+    fuel_percentage: float = Field(..., ge=0.0, le=100.0)
+    distance_km: float = Field(..., ge=0.0)
+    average_speed_kmh: float = Field(default=30.0, ge=0.0, le=200.0)
+    stop_count: int = Field(default=0, ge=0, le=500)
+    consumption_rate: float = Field(..., gt=0.0, le=1.0)
+
+
+class ConsumptionPredictRequest(BaseModel):
+    current_fuel_liters: float = Field(..., ge=0.0, le=100.0)
+    tank_liters: float = Field(default=4.2, gt=0.0, le=100.0)
+    current_fuel_pct: float = Field(default=50.0, ge=0.0, le=100.0)
+    recent_distance_km: float = Field(default=5.0, ge=0.0)
+    recent_speed_kmh: float = Field(default=30.0, ge=0.0, le=200.0)
+    recent_stop_count: int = Field(default=1, ge=0, le=500)
+    training_rows: List[ConsumptionSample] = Field(default_factory=list)
+
+
+class SegmentReading(BaseModel):
+    fuel_drop_pct: float
+    distance_km: float = Field(..., ge=0.0)
+    speed_kmh: float = Field(default=0.0, ge=0.0)
+    consumption_pct_per_km: float = Field(default=0.0, ge=0.0)
+    dt_seconds: float = Field(default=30.0, ge=1.0)
+
+
+class AnomalyDetectRequest(BaseModel):
+    history: List[SegmentReading] = Field(default_factory=list)
+    current: SegmentReading
+
+
+class PriceForecastRequest(BaseModel):
+    gasoline_base_price: float = Field(default=65.0, gt=0.0)
+    diesel_base_price: float = Field(default=58.0, gt=0.0)
+    kerosene_base_price: float = Field(default=75.0, gt=0.0)
+    local_history_prices: List[float] = Field(default_factory=list)
+
+
+# ------------------------------------------------------------
+# Health check
+# ------------------------------------------------------------
+@app.get("/health")
+def health() -> dict:
+    return {
+        "status": "ok",
+        "service": "ifuelmo-ml-api",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# ------------------------------------------------------------
+# 1. Random Forest Regressor — Fuel Consumption Prediction
+# ------------------------------------------------------------
+@app.post("/predict/consumption", dependencies=[Depends(verify_api_key)])
+def predict_consumption(req: ConsumptionPredictRequest) -> dict:
+    rows = [
+        r for r in req.training_rows
+        if r.distance_km > 0 and 0.005 <= r.consumption_rate <= 0.25
+    ]
+
+    if len(rows) >= 10:
+        df = pd.DataFrame([r.model_dump() for r in rows])
+        feature_cols = ["fuel_percentage", "distance_km", "average_speed_kmh", "stop_count"]
+        X = df[feature_cols].values
+        y = df["consumption_rate"].values
+
+        model = RandomForestRegressor(
+            n_estimators=100,
+            max_depth=8,
+            min_samples_leaf=2,
+            random_state=42,
+        )
+        model.fit(X, y)
+
+        x_pred = np.array([[
+            req.current_fuel_pct,
+            max(req.recent_distance_km, 0.5),
+            req.recent_speed_kmh,
+            req.recent_stop_count,
+        ]])
+        rate = float(model.predict(x_pred)[0])
+        mode = "random_forest"
+        model_name = "Random Forest Regression"
+    elif len(rows) > 0:
+        rate = float(np.mean([r.consumption_rate for r in rows]))
+        mode = "sample_mean_fallback"
+        model_name = "Random Forest Regression (Warmup Mean)"
+    else:
+        rate = 0.025  # ~40 km/L motorcycle baseline
+        mode = "baseline_fallback"
+        model_name = "Random Forest Regression (Baseline)"
+
+    rate = float(np.clip(rate, 0.008, 0.25))
+    est_range_km = round(req.current_fuel_liters / rate, 2) if req.current_fuel_liters > 0 else 0.0
+
+    return {
+        "success": True,
+        "mode": mode,
+        "model_name": model_name,
+        "training_samples": len(rows),
+        "predicted_consumption_rate": round(rate, 5),
+        "estimated_km_per_liter": round(1.0 / rate, 2),
+        "current_fuel_liters": round(req.current_fuel_liters, 3),
+        "estimated_range_km": est_range_km,
+    }
+
+
+# ------------------------------------------------------------
+# 2. Isolation Forest — Unusual Fuel Reading Detection
+# ------------------------------------------------------------
+@app.post("/detect/anomaly", dependencies=[Depends(verify_api_key)])
+def detect_anomaly(req: AnomalyDetectRequest) -> dict:
+    cur = req.current
+
+    # Immediate physical guard: large drop while stationary (leak / siphon / sensor glitch)
+    if cur.distance_km < 0.02 and cur.fuel_drop_pct >= 3.0:
+        return {
+            "success": True,
+            "mode": "physical_rule",
+            "is_anomaly": True,
+            "anomaly_type": "CONSUMPTION_HIGH",
+            "reason": "stationary_fuel_drop",
+            "anomaly_score": -1.0,
+            "message": f"Fuel dropped {cur.fuel_drop_pct:.1f}% while stationary ({cur.distance_km:.3f} km).",
+        }
+
+    def to_vec(s: SegmentReading) -> List[float]:
+        return [
+            s.fuel_drop_pct,
+            s.distance_km,
+            s.speed_kmh,
+            s.consumption_pct_per_km,
+            s.dt_seconds,
+        ]
+
+    if len(req.history) >= 15:
+        X_hist = np.array([to_vec(s) for s in req.history], dtype=float)
+        clf = IsolationForest(
+            n_estimators=100,
+            contamination=0.08,
+            random_state=42,
+        )
+        clf.fit(X_hist)
+
+        x_cur = np.array([to_vec(cur)], dtype=float)
+        pred = int(clf.predict(x_cur)[0])        # -1 = anomaly, 1 = normal
+        score = float(clf.decision_function(x_cur)[0])
+        is_anomaly = pred == -1
+
+        median_rate = float(np.median([s.consumption_pct_per_km for s in req.history if s.consumption_pct_per_km > 0] or [0.0]))
+        if cur.consumption_pct_per_km >= median_rate:
+            atype = "CONSUMPTION_HIGH"
+            direction = "higher"
+        else:
+            atype = "CONSUMPTION_LOW"
+            direction = "lower"
+
+        msg = (
+            f"Isolation Forest flagged an unusual reading ({cur.consumption_pct_per_km:.2f}%/km vs "
+            f"median {median_rate:.2f}%/km, {direction} than normal)."
+            if is_anomaly
+            else "Reading within normal Isolation Forest bounds."
+        )
+
+        return {
+            "success": True,
+            "mode": "isolation_forest",
+            "is_anomaly": is_anomaly,
+            "anomaly_type": atype if is_anomaly else None,
+            "reason": "isolation_forest_outlier" if is_anomaly else "normal",
+            "anomaly_score": round(score, 4),
+            "baseline_median_pct_per_km": round(median_rate, 3),
+            "message": msg,
+        }
+
+    # Warmup fallback (< 15 historical segments)
+    valid_rates = [s.consumption_pct_per_km for s in req.history if s.consumption_pct_per_km > 0]
+    if len(valid_rates) >= 5 and cur.consumption_pct_per_km > 0:
+        avg_rate = float(np.mean(valid_rates))
+        dev_pct = ((cur.consumption_pct_per_km - avg_rate) / avg_rate) * 100.0
+        if abs(dev_pct) >= 30.0:
+            atype = "CONSUMPTION_HIGH" if dev_pct > 0 else "CONSUMPTION_LOW"
+            return {
+                "success": True,
+                "mode": "threshold_fallback",
+                "is_anomaly": True,
+                "anomaly_type": atype,
+                "reason": "deviation_threshold",
+                "anomaly_score": round(-abs(dev_pct) / 100.0, 4),
+                "baseline_median_pct_per_km": round(avg_rate, 3),
+                "message": f"Consumption deviated {abs(dev_pct):.1f}% from recent baseline ({avg_rate:.2f}%/km).",
+            }
+
+    return {
+        "success": True,
+        "mode": "warmup",
+        "is_anomaly": False,
+        "anomaly_type": None,
+        "reason": "insufficient_history",
+        "anomaly_score": 0.0,
+        "message": "Collecting baseline segments.",
+    }
+
+
+# ------------------------------------------------------------
+# 3. ARIMA — Fuel Price Trend Prediction (Internet Data + Local History)
+# ------------------------------------------------------------
+def fetch_yahoo_weekly_close(symbol: str) -> Optional[pd.Series]:
+    """Fetch 1-year weekly close prices from Yahoo Finance chart endpoint."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1y&interval=1wk"
+    headers = {"User-Agent": "iFuelMo-ML/1.0"}
+    try:
+        res = requests.get(url, headers=headers, timeout=10)
+        if res.status_code != 200:
+            return None
+        payload = res.json()
+        result = payload["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        closes = result["indicators"]["quote"][0]["close"]
+        pairs = [
+            (pd.to_datetime(ts, unit="s", utc=True).normalize(), float(c))
+            for ts, c in zip(timestamps, closes)
+            if c is not None
+        ]
+        if len(pairs) < 12:
+            return None
+        idx, vals = zip(*pairs)
+        s = pd.Series(vals, index=pd.DatetimeIndex(idx)).sort_index()
+        return s[~s.index.duplicated(keep="last")]
+    except Exception as exc:
+        logger.warning("Failed fetching %s: %s", symbol, exc)
+        return None
+
+
+def fit_arima_pct_change(series: pd.Series) -> float:
+    """Fit ARIMA on log/price series and return predicted next-week % change."""
+    clean = series.dropna().astype(float)
+    if len(clean) < 10:
+        return 0.0
+
+    for order in [(1, 1, 1), (1, 1, 0), (0, 1, 1)]:
+        try:
+            model = ARIMA(clean.values, order=order)
+            fitted = model.fit()
+            next_val = float(fitted.forecast(steps=1)[0])
+            last_val = float(clean.iloc[-1])
+            if last_val > 0 and np.isfinite(next_val):
+                return float(np.clip((next_val - last_val) / last_val, -0.08, 0.08))
+        except Exception:
+            continue
+    return 0.0
+
+
+def next_tuesday_iso() -> str:
+    """Philippines fuel price adjustments typically take effect on Tuesdays."""
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    days_ahead = (1 - today.weekday()) % 7  # Tuesday == 1
+    if days_ahead == 0:
+        days_ahead = 7
+    return (today + timedelta(days=days_ahead)).isoformat()
+
+
+@app.post("/predict/price-trend", dependencies=[Depends(verify_api_key)])
+def predict_price_trend(req: PriceForecastRequest) -> dict:
+    brent = fetch_yahoo_weekly_close("BZ=F")
+    usd_php = fetch_yahoo_weekly_close("PHP=X")
+
+    source = "internet_brent_fx_arima"
+    if brent is not None and usd_php is not None:
+        df = pd.concat({"brent": brent, "fx": usd_php}, axis=1).ffill().dropna()
+        if len(df) >= 12:
+            php_oil_index = df["brent"] * df["fx"]
+            pct_change = fit_arima_pct_change(php_oil_index)
+        else:
+            pct_change = fit_arima_pct_change(brent)
+            source = "internet_brent_arima"
+    elif brent is not None:
+        pct_change = fit_arima_pct_change(brent)
+        source = "internet_brent_arima"
+    elif len(req.local_history_prices) >= 10:
+        pct_change = fit_arima_pct_change(pd.Series(req.local_history_prices))
+        source = "local_history_arima"
+    else:
+        pct_change = 0.0
+        source = "insufficient_data_stable"
+
+    # If local station history is also provided, blend gently (70% market, 30% local)
+    if len(req.local_history_prices) >= 10 and source.startswith("internet"):
+        local_pct = fit_arima_pct_change(pd.Series(req.local_history_prices))
+        pct_change = 0.7 * pct_change + 0.3 * local_pct
+
+    effective_date = next_tuesday_iso()
+
+    def build_group(group_key: str, base_price: float, sensitivity: float) -> dict:
+        raw_delta = base_price * pct_change * sensitivity
+        if abs(raw_delta) < 0.15:
+            trend = "STABLE"
+            amount = 0.0
+        elif raw_delta > 0:
+            trend = "INCREASE"
+            amount = round(abs(raw_delta), 2)
+        else:
+            trend = "DECREASE"
+            amount = round(abs(raw_delta), 2)
+
+        predicted_price = round(
+            base_price + (amount if trend == "INCREASE" else (-amount if trend == "DECREASE" else 0.0)),
+            2,
+        )
+        return {
+            "fuel_group": group_key,
+            "trend": trend,
+            "amount": amount,
+            "predicted_price": predicted_price,
+            "effective_date": effective_date,
+            "is_active": 1,
+        }
+
+    forecasts = [
+        build_group("gasoline", req.gasoline_base_price, 1.00),
+        build_group("diesel", req.diesel_base_price, 0.95),
+        build_group("kerosene", req.kerosene_base_price, 0.90),
+    ]
+
+    return {
+        "success": True,
+        "algorithm": "ARIMA(1,1,1)",
+        "data_source": source,
+        "market_pct_change": round(pct_change * 100.0, 3),
+        "effective_date": effective_date,
+        "forecasts": forecasts,
+    }
