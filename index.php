@@ -3,10 +3,10 @@
 // File: index.php — V4 (Full Consolidated Update)
 // ============================================================
 session_start();
-require_once 'config/database.php';
-require_once 'includes/functions.php';
-require_once 'includes/csrf.php';
-require_once 'includes/mailer.php'; 
+require_once __DIR__ . '/BackEnd/config/database.php';
+require_once __DIR__ . '/BackEnd/includes/functions.php';
+require_once __DIR__ . '/BackEnd/includes/csrf.php';
+require_once __DIR__ . '/BackEnd/includes/mailer.php'; 
 
 if (isset($_SESSION['user_role']) && $_SESSION['user_role'] === 'admin' && !isset($_GET['logout'])) {
     header('Location: admin.php');
@@ -19,6 +19,10 @@ if (empty($_SESSION['pair_csrf']))   $_SESSION['pair_csrf']   = bin2hex(random_b
 $isLoggedIn = isset($_SESSION['user_id']);
 
 if (isset($_GET['logout'])) {
+    if (!empty($_SESSION['user_id'])) {
+        release_user_session_lock($pdo, (int)$_SESSION['user_id']);
+    }
+    $_SESSION = [];
     session_destroy();
     header('Location: index.php');
     exit;
@@ -26,6 +30,7 @@ if (isset($_GET['logout'])) {
 
 // ---------- AJAX login/register/verify/reset ----------
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    header('Content-Type: application/json; charset=utf-8');
     $action = $_POST['action'] ?? '';
 
     if ($action === 'login') {
@@ -59,6 +64,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($user) {
+            $lock = claim_user_session_lock($pdo, (int)$user['id']);
+            if (!$lock['ok']) {
+                echo json_encode([
+                    'success'           => false,
+                    'already_logged_in' => true,
+                    'message'           => $lock['message'],
+                ]);
+                exit;
+            }
+
             $_SESSION['user_id']    = $user['id'];
             $_SESSION['user_name']  = $user['name'];
             $_SESSION['user_email'] = $user['email'];
@@ -110,6 +125,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         
         $pdo->prepare("UPDATE users SET is_verified = 1, otp_code = NULL, otp_expires_at = NULL WHERE id = ?")->execute([$user['id']]);
         
+        $lock = claim_user_session_lock($pdo, (int)$user['id']);
+        if (!$lock['ok']) {
+            echo json_encode(['success' => false, 'message' => $lock['message']]);
+            exit;
+        }
+
         $_SESSION['user_id']    = $user['id'];
         $_SESSION['user_name']  = $user['name'];
         $_SESSION['user_email'] = $user['email'];
@@ -249,14 +270,20 @@ if ($isLoggedIn && $device) {
                     'trip_start' => $r['created_at'], 'trip_end' => $r['created_at'],
                     'segments' => 0, 'total_km' => 0.0,
                     'fuel_min' => (float)$r['fuel_percentage'], 'fuel_max' => (float)$r['fuel_percentage'],
+                    'fuel_used_pct' => 0.0, 'prev_fuel' => (float)$r['fuel_percentage'],
                     'rate_sum' => 0.0, 'rate_n' => 0,
                 ];
             }
+            $curFuel = (float)$r['fuel_percentage'];
             $current['trip_end'] = $r['created_at'];
             $current['segments'] += 1;
             $current['total_km'] += (float)$r['distance_km'];
-            $current['fuel_min'] = min($current['fuel_min'], (float)$r['fuel_percentage']);
-            $current['fuel_max'] = max($current['fuel_max'], (float)$r['fuel_percentage']);
+            $current['fuel_min'] = min($current['fuel_min'], $curFuel);
+            $current['fuel_max'] = max($current['fuel_max'], $curFuel);
+            if ($current['prev_fuel'] > $curFuel) {
+                $current['fuel_used_pct'] += ($current['prev_fuel'] - $curFuel);
+            }
+            $current['prev_fuel'] = $curFuel;
             if ($r['consumption_pct_per_km'] !== null) {
                 $current['rate_sum'] += (float)$r['consumption_pct_per_km'];
                 $current['rate_n'] += 1;
@@ -293,7 +320,7 @@ if ($isLoggedIn && $device) {
         $segCnt = $pdo->prepare("
             SELECT COUNT(*) FROM trip_segments
             WHERE user_id = ? AND device_id = ?
-              AND distance_km >= 0.25 AND consumption_pct_per_km IS NOT NULL
+              AND distance_km >= 0.05 AND consumption_pct_per_km IS NOT NULL
         ");
         $segCnt->execute([(int)$_SESSION['user_id'], (int)$device['id']]);
         $realTripSamples = (int)$segCnt->fetchColumn();
@@ -306,7 +333,6 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <title>iFuelMo</title>
@@ -334,6 +360,11 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
             <div class="login-brand-text"><h2>IFUEL-MO</h2><span>SMART REFUELING COMPANION</span></div>
         </div>
         <form id="loginForm">
+            <?php if (!empty($GLOBALS['IFUELMO_SESSION_INVALIDATED'])): ?>
+            <div style="background:rgba(234,179,8,0.12); border:1px solid #eab308; color:#fde047; font-size:12px; padding:10px; border-radius:8px; margin-bottom:12px; text-align:center;">
+                Your previous session ended or is no longer active. Please log in again.
+            </div>
+            <?php endif; ?>
             <label>Email</label>
             <div class="input-group"><input type="email" id="loginEmail" placeholder="aeiou@example.com" required></div>
             <label>Password</label>
@@ -445,7 +476,11 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                 </div>
                 <div class="card-footer">
                     <span>Tank Capacity: <span id="dashTankCapacity"><?= number_format($activeTankLiters, 1) ?></span> L</span>
-                    <span><i class="fa-solid fa-rotate-right"></i> <span id="dashLastSync">Just now</span></span>
+                    <span style="display:inline-flex; align-items:center; gap:5px;">
+                        <i id="dashSyncIcon" class="fa-solid fa-rotate-right" style="cursor:pointer;" title="Refresh fuel status now"></i>
+                        <span id="dashLastSync">Just now</span>
+                        <span id="dashRefreshCountdown" style="color:#22c55e; font-weight:600; font-variant-numeric:tabular-nums;">(15s)</span>
+                    </span>
                 </div>
                 <div id="dashMlNotice" class="hidden" style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(234,179,8,0.12); border:1px solid rgba(234,179,8,0.35); color:#fde047; font-size:11px; line-height:1.4;"></div>
             </div>
@@ -476,15 +511,21 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                         <h3 class="card-title">Consumption History</h3>
                         <p class="subtext-sm">Your trip records from the GPS tracker</p>
                     </div>
-                    <?php if (!empty($consumptionHistory)): ?>
-                    <button type="button" id="openDeleteHistoryBtn" style="background:transparent; border:1px solid #ef4444; color:#ef4444; padding:6px 12px; border-radius:6px; font-size:13px; cursor:pointer; white-space:nowrap;">
-                        <i class="fas fa-trash-alt"></i> Delete
-                    </button>
-                    <?php endif; ?>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <button type="button" onclick="window.location.reload()" style="background:transparent; border:1px solid var(--border-light); color:var(--text-main); padding:6px 10px; border-radius:6px; font-size:13px; cursor:pointer; white-space:nowrap;">
+                            <i class="fa-solid fa-rotate"></i> Refresh
+                        </button>
+                        <?php if (!empty($consumptionHistory)): ?>
+                        <button type="button" id="openDeleteHistoryBtn" style="background:transparent; border:1px solid #ef4444; color:#ef4444; padding:6px 12px; border-radius:6px; font-size:13px; cursor:pointer; white-space:nowrap;">
+                            <i class="fas fa-trash-alt"></i> Delete
+                        </button>
+                        <?php endif; ?>
+                    </div>
                 </div>
+                <div id="tripRecorderStatus" style="font-size:12px; margin-bottom:10px; color:#8b92a5;">Checking GPS &amp; ESP32 status…</div>
 
                 <?php if (empty($consumptionHistory)): ?>
-                    <p style="padding:20px;color:#8b92a5;text-align:center;">No trip history yet. Open the Gas Station Finder and ride to start recording.</p>
+                    <p style="padding:20px;color:#8b92a5;text-align:center;">No trip history yet. Turn on your ESP32 device and ride while logged in to start recording automatically.</p>
                 <?php else: ?>
                     <table class="history-table">
                         <thead><tr><th>TRIP</th><th>DISTANCE</th><th>FUEL USED</th><th>AVG KM/L</th></tr></thead>
@@ -493,16 +534,15 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                                 $startLabel = date('M j, H:i', strtotime($row['trip_start']));
                                 $endLabel   = date('H:i', strtotime($row['trip_end']));
                                 $km         = (float)$row['total_km'];
-                                $pctUsed    = max(0, (float)$row['fuel_max'] - (float)$row['fuel_min']);
+                                $pctUsed    = isset($row['fuel_used_pct']) ? (float)$row['fuel_used_pct'] : max(0, (float)$row['fuel_max'] - (float)$row['fuel_min']);
                                 $litersUsed = $pctUsed / 100 * $activeTankLiters;
                                 $kmPerL     = ($litersUsed > 0) ? ($km / $litersUsed) : null;
-                                $durMin     = isset($row['duration_min']) ? (int)$row['duration_min'] : null;
+                                $durMin     = isset($row['duration_min']) ? (int)$row['duration_min'] : 0;
+                                $durText    = $durMin > 0 ? ($durMin . ' min') : '< 1 min';
                             ?>
                             <tr>
                                 <td><?= htmlspecialchars($startLabel) ?> – <?= htmlspecialchars($endLabel) ?>
-                                    <?php if ($durMin !== null && $durMin > 0): ?>
-                                        <br><small style="color:#8b92a5;"><?= $durMin ?> min · <?= (int)$row['segments'] ?> segments</small>
-                                    <?php endif; ?></td>
+                                    <br><small style="color:#8b92a5;"><?= $durText ?> · <?= (int)$row['segments'] ?> segment<?= ((int)$row['segments'] === 1 ? '' : 's') ?></small></td>
                                 <td><?= number_format($km, 2) ?> km</td>
                                 <td><?= $litersUsed > 0 ? number_format($litersUsed, 2) . ' L' : '—' ?></td>
                                 <td><?php if ($kmPerL !== null && $kmPerL > 0 && $kmPerL < 500): ?><?= number_format($kmPerL, 1) ?> km/L<?php else: ?>—<?php endif; ?></td>
@@ -528,8 +568,8 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                 <?php if ($device && $realTripSamples < 10): ?>
                     <div style="margin:10px 0 12px; padding:10px 12px; border-radius:8px; background:rgba(234,179,8,0.12); border:1px solid rgba(234,179,8,0.35); color:#fde047; font-size:12px; line-height:1.45;">
                         <i class="fa-solid fa-triangle-exclamation"></i>
-                        <strong>Low Training Data (<?= $realTripSamples ?>/10 real segments):</strong>
-                        ML predictions are still shown below, but values may be slightly high or off because the model is using baseline/warmup data. Keep the ESP32 ON while riding (Gas Station Finder open) to record real trips ≥ 250 m.
+                        <strong>Low Training Data (<?= $realTripSamples ?>/10 consumption readings):</strong>
+                        ML predictions are still shown below, but values may be slightly high or off because the model is using baseline/warmup data. Keep the ESP32 ON and stay logged in while riding to record real trips automatically.
                     </div>
                 <?php endif; ?>
                 <?php if (empty($mlHistory)): ?>
@@ -685,61 +725,65 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
 
             <!-- MOTORCYCLE REGISTRATION -->
             <div class="main-card settings-card" style="margin-bottom:16px;">
-                <div class="settings-item">
+                <div class="settings-item" style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
                     <div>
                         <h4>My Motorcycle</h4>
                         <p style="color:var(--text-muted); font-size:13px;">
                             <?= $motorcycle ? 'Registered: ' . htmlspecialchars($motorcycle['brand'] . ' ' . $motorcycle['model']) : 'Register your motorcycle to calibrate fuel readings.' ?>
                         </p>
                     </div>
+                    <?php if ($motorcycle): ?>
+                    <button type="button" id="toggleEditMotoBtn" class="btn-ghost" style="padding:6px 12px; font-size:12px; white-space:nowrap;">Edit</button>
+                    <?php endif; ?>
                 </div>
-                
-                <?php if (!$motorcycle): ?>
-                <form id="registerMotorcycleForm" style="margin-top:16px; display:flex; flex-direction:column; gap:10px;">
-                    <div style="display:flex; gap:10px;">
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Brand</label>
-                            <input type="text" id="motoBrand" placeholder="e.g. Honda" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
-                        </div>
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Model</label>
-                            <input type="text" id="motoModel" placeholder="e.g. Click 125i" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
-                        </div>
-                    </div>
-                    <div style="display:flex; gap:10px;">
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Year</label>
-                            <input type="number" id="motoYear" placeholder="2023" min="1900" max="2099" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
-                        </div>
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Tank Capacity (L)</label>
-                            <input type="number" id="motoTank" step="0.1" placeholder="4.2" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
-                        </div>
-                    </div>
-                    <div style="display:flex; gap:10px;">
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Plate Number</label>
-                            <input type="text" id="motoPlate" placeholder="ABC-1234" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; text-transform:uppercase;">
-                        </div>
-                        <div style="flex:1;">
-                            <label style="font-size:12px; color:var(--text-secondary);">Fuel Type</label>
-                            <select id="motoFuel" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
-                                <option value="Regular">Regular</option>
-                                <option value="Premium">Premium</option>
-                            </select>
-                        </div>
-                    </div>
-                    <button type="submit" class="btn-primary-green" style="margin-top:8px;">Save Motorcycle</button>
-                    <div id="motoMsg" style="font-size:13px; text-align:center;"></div>
-                </form>
-                <?php else: ?>
-                <div style="margin-top:16px; display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:13px; color:var(--text-secondary);">
+
+                <?php if ($motorcycle): ?>
+                <div id="motoSummaryGrid" style="margin-top:16px; display:grid; grid-template-columns:1fr 1fr; gap:10px; font-size:13px; color:var(--text-secondary);">
                     <div><strong>Plate No:</strong> <?= htmlspecialchars($motorcycle['plateNumber']) ?></div>
                     <div><strong>Year:</strong> <?= htmlspecialchars($motorcycle['yearModel']) ?></div>
                     <div><strong>Fuel:</strong> <?= htmlspecialchars($motorcycle['fuelType']) ?></div>
                     <div><strong>Tank:</strong> <?= number_format($motorcycle['tankCapacity'], 1) ?> L</div>
                 </div>
                 <?php endif; ?>
+
+                <form id="registerMotorcycleForm" data-update="<?= $motorcycle ? '1' : '0' ?>" class="<?= $motorcycle ? 'hidden' : '' ?>" style="margin-top:16px; display:flex; flex-direction:column; gap:10px;">
+                    <div style="display:flex; gap:10px;">
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Brand</label>
+                            <input type="text" id="motoBrand" placeholder="e.g. Honda" value="<?= htmlspecialchars($motorcycle['brand'] ?? '') ?>" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
+                        </div>
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Model</label>
+                            <input type="text" id="motoModel" placeholder="e.g. Click 125i" value="<?= htmlspecialchars($motorcycle['model'] ?? '') ?>" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:10px;">
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Year</label>
+                            <input type="number" id="motoYear" placeholder="2023" min="1900" max="2099" value="<?= htmlspecialchars($motorcycle['yearModel'] ?? '') ?>" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
+                        </div>
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Tank Capacity (L)</label>
+                            <input type="number" id="motoTank" step="0.1" placeholder="4.2" value="<?= htmlspecialchars($motorcycle['tankCapacity'] ?? '') ?>" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:10px;">
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Plate Number</label>
+                            <input type="text" id="motoPlate" placeholder="ABC-1234" value="<?= htmlspecialchars($motorcycle['plateNumber'] ?? '') ?>" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; text-transform:uppercase;">
+                        </div>
+                        <div style="flex:1;">
+                            <label style="font-size:12px; color:var(--text-secondary);">Fuel Type</label>
+                            <select id="motoFuel" required style="width:100%; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff;">
+                                <option value="Regular" <?= (($motorcycle['fuelType'] ?? '') === 'Regular') ? 'selected' : '' ?>>Regular</option>
+                                <option value="Premium" <?= (($motorcycle['fuelType'] ?? '') === 'Premium') ? 'selected' : '' ?>>Premium</option>
+                                <option value="Diesel" <?= (($motorcycle['fuelType'] ?? '') === 'Diesel') ? 'selected' : '' ?>>Diesel</option>
+                            </select>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn-primary-green" style="margin-top:8px;"><?= $motorcycle ? 'Update Motorcycle' : 'Save Motorcycle' ?></button>
+                    <div id="motoMsg" style="font-size:13px; text-align:center;"></div>
+                </form>
             </div>
 
             <div class="main-card settings-card" style="margin-bottom:16px;">
@@ -906,6 +950,7 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                 <div style="font-size:11px; color:var(--text-muted); margin-bottom:4px; text-transform:uppercase; letter-spacing:0.5px;">Reporting for:</div>
                 <strong id="suggestStationName" style="font-size:15px; display:block; color:var(--accent-green);">—</strong>
             </div>
+            <div id="trendIndicator" style="display:none; padding:8px 12px; border-radius:8px; font-size:12px; font-weight:600; text-align:center;"></div>
             <div style="font-size:12px; color:var(--text-muted); margin-bottom:-4px;">Fill in the new price for any fuel type you want to update. Leave the others blank.</div>
             <div id="fuelInputsContainer" style="display:flex; flex-direction:column; gap:10px; margin-bottom:8px;"></div>
             <div>
@@ -952,15 +997,16 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
         <div style="position: relative; margin-bottom: 12px; z-index: 2000;">
             <div style="display:flex; gap:8px; margin-bottom: 8px;">
                 <div style="width: 32px; display:flex; align-items:center; justify-content:center; color:#22c55e;"><i class="fa-solid fa-circle-dot" style="font-size:12px;"></i></div>
-                <input type="text" id="tripStartInput" placeholder="Search Starting Point..." autocomplete="off" style="flex:1; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; font-size:13px;">
-                <button type="button" id="tripStartBtn" class="btn-primary-green" style="width:48px; padding:0; border-radius:8px;"><i class="fa-solid fa-search"></i></button>
+                <input type="text" id="tripStartInput" placeholder="Starting Point (or tap Use GPS)..." autocomplete="off" style="flex:1; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; font-size:13px;">
+                <button type="button" id="useGpsStartBtn" title="Use My Current GPS Location" style="width:44px; padding:0; border-radius:8px; border:1px solid #3b82f6; background:rgba(59,130,246,0.15); color:#3b82f6; cursor:pointer;"><i class="fa-solid fa-location-crosshairs"></i></button>
+                <button type="button" id="tripStartBtn" title="Search Starting Point" class="btn-primary-green" style="width:44px; padding:0; border-radius:8px;"><i class="fa-solid fa-search"></i></button>
             </div>
             <div style="display:flex; gap:8px;">
                 <div style="width: 32px; display:flex; align-items:center; justify-content:center; color:#ef4444;"><i class="fa-solid fa-location-dot" style="font-size:14px;"></i></div>
-                <input type="text" id="tripEndInput" placeholder="Search Destination..." autocomplete="off" style="flex:1; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; font-size:13px;">
-                <button type="button" id="tripEndBtn" class="btn-primary-green" style="width:48px; padding:0; border-radius:8px;"><i class="fa-solid fa-search"></i></button>
+                <input type="text" id="tripEndInput" placeholder="Search Destination or gas station area..." autocomplete="off" style="flex:1; padding:12px; border-radius:8px; border:1px solid var(--border-light); background:var(--bg-input); color:#fff; font-size:13px;">
+                <button type="button" id="tripEndBtn" title="Search Destination" class="btn-primary-green" style="width:44px; padding:0; border-radius:8px;"><i class="fa-solid fa-search"></i></button>
             </div>
-            <div id="tripSearchSuggestions" class="hidden" style="position:absolute; top:100%; left:40px; right:56px; background:var(--bg-card); border:1px solid var(--border-light); border-radius:8px; margin-top:4px; max-height:200px; overflow-y:auto; z-index:2500; box-shadow:0 8px 24px rgba(0,0,0,0.5);"></div>
+            <div id="tripSearchSuggestions" class="hidden" style="position:absolute; top:100%; left:40px; right:0; background:var(--bg-card); border:1px solid var(--border-light); border-radius:8px; margin-top:4px; max-height:200px; overflow-y:auto; z-index:2500; box-shadow:0 8px 24px rgba(0,0,0,0.5);"></div>
         </div>
 
         <div id="tripInstruction" style="background:rgba(59,130,246,0.15); color:#3b82f6; padding:10px; border-radius:8px; font-size:13px; font-weight:600; text-align:center; margin-bottom:12px;">
@@ -1276,13 +1322,26 @@ window.showCustomToast = function(msg, type = 'success') {
         });
     }
 
-    // --- 6. MOTORCYCLE REGISTRATION ---
-    const motoForm = document.getElementById('registerMotorcycleForm');
+    // --- 6. MOTORCYCLE REGISTRATION / EDIT ---
+    const toggleEditMotoBtn = document.getElementById('toggleEditMotoBtn');
+    const motoSummaryGrid   = document.getElementById('motoSummaryGrid');
+    const motoForm          = document.getElementById('registerMotorcycleForm');
+    if (toggleEditMotoBtn && motoForm) {
+        toggleEditMotoBtn.addEventListener('click', () => {
+            const isHidden = motoForm.classList.contains('hidden');
+            motoForm.classList.toggle('hidden', !isHidden);
+            if (motoSummaryGrid) motoSummaryGrid.classList.toggle('hidden', isHidden);
+            toggleEditMotoBtn.textContent = isHidden ? 'Cancel' : 'Edit';
+        });
+    }
     if (motoForm) {
         motoForm.addEventListener('submit', async (e) => {
             e.preventDefault();
+            const isUpdate = motoForm.dataset.update === '1';
+            const defaultLabel = isUpdate ? 'Update Motorcycle' : 'Save Motorcycle';
             const btn = motoForm.querySelector('button'); btn.disabled = true; btn.textContent = 'Saving...';
             const payload = {
+                update: isUpdate,
                 brand: document.getElementById('motoBrand').value.trim(), model: document.getElementById('motoModel').value.trim(),
                 yearModel: document.getElementById('motoYear').value, tankCapacity: document.getElementById('motoTank').value,
                 plateNumber: document.getElementById('motoPlate').value.trim().toUpperCase(), fuelType: document.getElementById('motoFuel').value
@@ -1290,9 +1349,9 @@ window.showCustomToast = function(msg, type = 'success') {
             try {
                 const res = await fetch('api/register_motorcycle.php', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': window.CSRF_USER }, body: JSON.stringify(payload) });
                 const data = await res.json();
-                if (data.success) { showCustomToast('Motorcycle registered! Reloading...'); setTimeout(() => window.location.reload(), 1000); }
-                else { showCustomToast(data.message || 'Failed to save.', 'error'); btn.disabled = false; btn.textContent = 'Save Motorcycle'; }
-            } catch { showCustomToast('Network error', 'error'); btn.disabled = false; btn.textContent = 'Save Motorcycle'; }
+                if (data.success) { showCustomToast(isUpdate ? 'Motorcycle updated! Reloading...' : 'Motorcycle registered! Reloading...'); setTimeout(() => window.location.reload(), 1000); }
+                else { showCustomToast(data.message || 'Failed to save.', 'error'); btn.disabled = false; btn.textContent = defaultLabel; }
+            } catch { showCustomToast('Network error', 'error'); btn.disabled = false; btn.textContent = defaultLabel; }
         });
     }
 
@@ -1339,11 +1398,23 @@ window.showCustomToast = function(msg, type = 'success') {
 
     // Login
     if (loginForm) {
+        let loginBusy = false;
         loginForm.addEventListener('submit', async (e) => {
-            e.preventDefault(); loginError.style.display = 'none';
-            const fd = new FormData(); fd.append('action', 'login'); fd.append('email', document.getElementById('loginEmail').value.trim()); fd.append('password', document.getElementById('loginPassword').value.trim());
+            e.preventDefault();
+            if (loginBusy) return;
+            loginBusy = true;
+            loginError.style.display = 'none';
+            const submitBtn = loginForm.querySelector('button[type="submit"]');
+            const origLabel = submitBtn ? submitBtn.textContent : 'LOG IN';
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'LOGGING IN...'; }
+
+            const fd = new FormData();
+            fd.append('action', 'login');
+            fd.append('email', document.getElementById('loginEmail').value.trim());
+            fd.append('password', document.getElementById('loginPassword').value.trim());
             try {
-                const res = await fetch('index.php', { method: 'POST', body: fd }); const data = await res.json();
+                const res = await fetch('index.php', { method: 'POST', body: fd });
+                const data = await res.json();
                 if (data.success) {
                     if (data.is_admin) window.location.href = 'admin.php';
                     else { loginPage.classList.remove('active'); mainApp.classList.add('active'); setTimeout(() => location.reload(), 300); }
@@ -1352,11 +1423,17 @@ window.showCustomToast = function(msg, type = 'success') {
                     document.getElementById('otpEmailDisplay').textContent = pendingEmail;
                     loginPage.classList.remove('active');
                     otpModal.classList.remove('hidden');
-                } else { 
-                    loginError.textContent = data.message || 'Login failed'; 
-                    loginError.style.display = 'block'; 
+                } else {
+                    loginError.textContent = data.message || 'Login failed';
+                    loginError.style.display = 'block';
                 }
-            } catch { loginError.textContent = 'Connection error'; loginError.style.display = 'block'; }
+            } catch {
+                loginError.textContent = 'Connection error';
+                loginError.style.display = 'block';
+            } finally {
+                loginBusy = false;
+                if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = origLabel; }
+            }
         });
     }
 
@@ -1555,28 +1632,29 @@ window.showCustomToast = function(msg, type = 'success') {
     });
 })();
 
-// Plan a Trip Logic (Final with Dual Search Bars)
+// Plan a Trip Logic (Final with Dual Search Bars + GPS + Drive Navigation)
 (function() {
     const resetBtn = document.getElementById('resetTripBtn');
     const findBtn = document.getElementById('findStopsBtn');
     const locateBtn = document.getElementById('locateMeBtn');
-    
+    const useGpsStartBtn = document.getElementById('useGpsStartBtn');
+
     const startInput = document.getElementById('tripStartInput');
     const startBtn = document.getElementById('tripStartBtn');
     const endInput = document.getElementById('tripEndInput');
     const endBtn = document.getElementById('tripEndBtn');
-    
+
     const instruction = document.getElementById('tripInstruction');
     const resultsDiv = document.getElementById('planTripResults');
     const searchSuggestions = document.getElementById('tripSearchSuggestions');
-    
+
     let tripMap = null;
     let stationsLayer = null;
     let startMarker = null;
     let endMarker = null;
     let routePolyline = null;
     let userLocationMarker = null;
-    
+
     let startLatLng = null;
     let endLatLng = null;
     let searchTimeout = null;
@@ -1584,75 +1662,152 @@ window.showCustomToast = function(msg, type = 'success') {
     const modal = document.getElementById('planTripModal');
     const observer = new MutationObserver((mutations) => {
         mutations.forEach((mutation) => {
-            if (mutation.attributeName === "class" && !modal.classList.contains('hidden')) initTripMap();
+            if (mutation.attributeName === 'class' && !modal.classList.contains('hidden')) initTripMap();
         });
     });
     observer.observe(modal, { attributes: true });
 
+    window.navigatePlanTripStop = function(lat, lng, encodedName, fullTrip) {
+        const stationName = decodeURIComponent(encodedName || 'Gas%20Station');
+        if (window.startArrivalTracking) {
+            window.startArrivalTracking(lat, lng, stationName);
+        }
+        let url = '';
+        if (fullTrip && startLatLng && endLatLng) {
+            url = `https://www.google.com/maps/dir/?api=1&origin=${startLatLng.lat},${startLatLng.lng}&destination=${endLatLng.lat},${endLatLng.lng}&waypoints=${lat},${lng}&travelmode=driving`;
+        } else if (startLatLng) {
+            url = `https://www.google.com/maps/dir/?api=1&origin=${startLatLng.lat},${startLatLng.lng}&destination=${lat},${lng}&travelmode=driving`;
+        } else {
+            url = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}&travelmode=driving`;
+        }
+        window.open(url, '_blank');
+    };
+
+    function useCurrentGpsForStart(triggerBtn) {
+        if (!navigator.geolocation) {
+            if (window.showCustomToast) window.showCustomToast('Geolocation not supported.', 'error');
+            return;
+        }
+        const origHtml = triggerBtn ? triggerBtn.innerHTML : '';
+        if (triggerBtn) triggerBtn.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:15px;"></i>';
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                const latlng = L.latLng(pos.coords.latitude, pos.coords.longitude);
+                tripMap.setView(latlng, 15);
+                if (userLocationMarker) tripMap.removeLayer(userLocationMarker);
+                userLocationMarker = L.marker(latlng, {
+                    icon: L.divIcon({
+                        html: `<div style="background:#3b82f6; width:20px; height:20px; box-sizing:border-box; border-radius:50%; border:3px solid #fff; box-shadow:0 0 10px rgba(59,130,246,0.8);"></div>`,
+                        className: 'trip-custom-marker', iconSize: [20, 20], iconAnchor: [10, 10]
+                    })
+                }).addTo(tripMap).bindPopup('You are here').openPopup();
+                startInput.value = 'My Current Location (GPS)';
+                if (startMarker) tripMap.removeLayer(startMarker);
+                startLatLng = null;
+                setStartPoint(latlng);
+                if (triggerBtn) triggerBtn.innerHTML = origHtml;
+                searchSuggestions.classList.add('hidden');
+            },
+            () => {
+                if (window.showCustomToast) window.showCustomToast('Location permission denied or unavailable.', 'error');
+                if (triggerBtn) triggerBtn.innerHTML = origHtml;
+            },
+            { enableHighAccuracy: true, timeout: 10000 }
+        );
+    }
+
+    async function searchNominatim(inputElement, isStart, pickFirstImmediately) {
+        const query = inputElement.value.trim();
+        if (query.length < 2) {
+            searchSuggestions.classList.add('hidden');
+            return;
+        }
+        try {
+            const res = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(query)}&countrycodes=ph&limit=5`);
+            const data = await res.json();
+            if (!Array.isArray(data) || data.length === 0) {
+                searchSuggestions.classList.add('hidden');
+                if (pickFirstImmediately && window.showCustomToast) {
+                    window.showCustomToast('Location not found. Try tapping directly on the map.', 'error');
+                }
+                return;
+            }
+            if (pickFirstImmediately) {
+                const place = data[0];
+                const latlng = L.latLng(parseFloat(place.lat), parseFloat(place.lon));
+                inputElement.value = place.display_name;
+                searchSuggestions.classList.add('hidden');
+                tripMap.setView(latlng, 15);
+                if (isStart) { if (startMarker) tripMap.removeLayer(startMarker); startLatLng = null; setStartPoint(latlng); }
+                else { if (endMarker) tripMap.removeLayer(endMarker); endLatLng = null; setEndPoint(latlng); }
+                return;
+            }
+            searchSuggestions.innerHTML = data.map(place => `
+                <div class="search-suggestion-item" data-lat="${place.lat}" data-lon="${place.lon}" style="padding:10px 12px; border-bottom:1px solid var(--border-light); cursor:pointer; font-size:12px; color:var(--text-main);">
+                    <i class="fa-solid fa-location-dot" style="color:var(--text-muted); margin-right:6px;"></i> ${escTripHtml(place.display_name)}
+                </div>
+            `).join('');
+            searchSuggestions.classList.remove('hidden');
+            document.querySelectorAll('.search-suggestion-item').forEach(item => {
+                item.addEventListener('click', function() {
+                    const latlng = L.latLng(parseFloat(this.dataset.lat), parseFloat(this.dataset.lon));
+                    inputElement.value = this.innerText.trim();
+                    searchSuggestions.classList.add('hidden');
+                    tripMap.setView(latlng, 15);
+                    if (isStart) { if (startMarker) tripMap.removeLayer(startMarker); startLatLng = null; setStartPoint(latlng); }
+                    else { if (endMarker) tripMap.removeLayer(endMarker); endLatLng = null; setEndPoint(latlng); }
+                });
+            });
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
     function initTripMap() {
         if (tripMap) { setTimeout(() => tripMap.invalidateSize(), 200); return; }
 
-        tripMap = L.map('tripMap', { zoomControl: false, dragging: !L.Browser.mobile }).setView([10.3157, 123.8854], 12);
+        tripMap = L.map('tripMap', { zoomControl: false, dragging: true }).setView([10.3157, 123.8854], 12);
         L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(tripMap);
         stationsLayer = L.layerGroup().addTo(tripMap);
 
         tripMap.on('click', function(e) {
-            if (!startLatLng) setStartPoint(e.latlng); else if (!endLatLng) setEndPoint(e.latlng);
+            if (!startLatLng) setStartPoint(e.latlng);
+            else if (!endLatLng) setEndPoint(e.latlng);
             searchSuggestions.classList.add('hidden');
         });
 
-        locateBtn.addEventListener('click', function() {
-            if (!navigator.geolocation) return alert('Geolocation not supported');
-            const originalIcon = locateBtn.innerHTML; locateBtn.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:16px;"></i>';
-            navigator.geolocation.getCurrentPosition(
-                (pos) => {
-                    const latlng = L.latLng(pos.coords.latitude, pos.coords.longitude); tripMap.setView(latlng, 15);
-                    if (userLocationMarker) tripMap.removeLayer(userLocationMarker);
-                    userLocationMarker = L.marker(latlng, { icon: L.divIcon({ html: `<div style="background:#3b82f6; width:20px; height:20px; box-sizing:border-box; border-radius:50%; border:3px solid #fff; box-shadow:0 0 10px rgba(59,130,246,0.8);"></div>`, className: 'trip-custom-marker', iconSize: [20, 20], iconAnchor: [10, 10] }) }).addTo(tripMap).bindPopup("You are here").openPopup();
-                    if (startMarker) tripMap.removeLayer(startMarker); startLatLng = null; setStartPoint(latlng);
-                    locateBtn.innerHTML = originalIcon; searchSuggestions.classList.add('hidden');
-                },
-                (err) => { alert('Location denied.'); locateBtn.innerHTML = originalIcon; },
-                { enableHighAccuracy: true, timeout: 10000 }
-            );
-        });
+        locateBtn?.addEventListener('click', () => useCurrentGpsForStart(locateBtn));
+        useGpsStartBtn?.addEventListener('click', () => useCurrentGpsForStart(useGpsStartBtn));
 
         function handleInput(inputElement, isStart) {
             clearTimeout(searchTimeout);
             const query = inputElement.value.trim();
             if (query.length < 3) { searchSuggestions.classList.add('hidden'); return; }
-            searchTimeout = setTimeout(async () => {
-                try {
-                    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(query)}&countrycodes=ph&limit=5`);
-                    const data = await res.json();
-                    if (data.length > 0) {
-                        searchSuggestions.innerHTML = data.map(place => `
-                            <div class="search-suggestion-item" data-lat="${place.lat}" data-lon="${place.lon}" style="padding:10px 12px; border-bottom:1px solid var(--border-light); cursor:pointer; font-size:12px; color:var(--text-main);">
-                                <i class="fa-solid fa-location-dot" style="color:var(--text-muted); margin-right:6px;"></i> ${place.display_name}
-                            </div>
-                        `).join('');
-                        searchSuggestions.classList.remove('hidden');
-                        document.querySelectorAll('.search-suggestion-item').forEach(item => {
-                            item.addEventListener('click', function() {
-                                const latlng = L.latLng(parseFloat(this.dataset.lat), parseFloat(this.dataset.lon));
-                                inputElement.value = this.innerText.trim(); searchSuggestions.classList.add('hidden'); tripMap.setView(latlng, 15);
-                                if (isStart) { if (startMarker) tripMap.removeLayer(startMarker); startLatLng = null; setStartPoint(latlng); }
-                                else { if (endMarker) tripMap.removeLayer(endMarker); endLatLng = null; setEndPoint(latlng); }
-                            });
-                        });
-                    } else searchSuggestions.classList.add('hidden');
-                } catch (e) { console.error(e); }
-            }, 500); 
+            searchTimeout = setTimeout(() => searchNominatim(inputElement, isStart, false), 450);
         }
 
         startInput.addEventListener('input', () => handleInput(startInput, true));
         endInput.addEventListener('input', () => handleInput(endInput, false));
+
+        startBtn?.addEventListener('click', () => searchNominatim(startInput, true, true));
+        endBtn?.addEventListener('click', () => searchNominatim(endInput, false, true));
+        startInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchNominatim(startInput, true, true); } });
+        endInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchNominatim(endInput, false, true); } });
+        findBtn?.addEventListener('click', () => { if (startLatLng && endLatLng) drawRouteAndFetch(); });
+    }
+
+    function updateFindBtnState(enabled, label) {
+        if (!findBtn) return;
+        findBtn.disabled = !enabled;
+        findBtn.style.opacity = enabled ? '1' : '0.5';
+        findBtn.style.pointerEvents = enabled ? 'auto' : 'none';
+        if (label) findBtn.textContent = label;
     }
 
     function setStartPoint(latlng) {
         startLatLng = latlng;
         startMarker = L.marker(startLatLng, { icon: L.divIcon({ html: `<div style="background:#22c55e; width:16px; height:16px; box-sizing:border-box; border-radius:50%; border:3px solid #fff; box-shadow:0 2px 6px rgba(0,0,0,0.4);"></div>`, className: 'trip-custom-marker', iconSize: [16, 16], iconAnchor: [8, 8] }) }).addTo(tripMap);
-        if (startInput.value === '') startInput.value = "Custom Map Location";
+        if (startInput.value === '') startInput.value = `${latlng.lat.toFixed(5)}, ${latlng.lng.toFixed(5)}`;
         instruction.innerHTML = `<i class="fa-solid fa-flag-checkered" style="color:#ef4444;"></i> Now set your <b>Destination</b>`;
         checkReady();
     }
@@ -1660,13 +1815,18 @@ window.showCustomToast = function(msg, type = 'success') {
     function setEndPoint(latlng) {
         endLatLng = latlng;
         endMarker = L.marker(endLatLng, { icon: L.divIcon({ html: `<div style="background:#ef4444; width:16px; height:16px; box-sizing:border-box; border-radius:50%; border:3px solid #fff; box-shadow:0 2px 6px rgba(0,0,0,0.4);"></div>`, className: 'trip-custom-marker', iconSize: [16, 16], iconAnchor: [8, 8] }) }).addTo(tripMap);
-        if (endInput.value === '') endInput.value = "Custom Map Location";
+        if (endInput.value === '') endInput.value = `${latlng.lat.toFixed(5)}, ${latlng.lng.toFixed(5)}`;
         instruction.innerHTML = `<i class="fa-solid fa-check" style="color:#22c55e;"></i> Ready! Calculating route...`;
         tripMap.fitBounds(L.latLngBounds([startLatLng, endLatLng]), { padding: [30, 30] });
         checkReady();
     }
 
-    function checkReady() { if (startLatLng && endLatLng) drawRouteAndFetch(); }
+    function checkReady() {
+        if (startLatLng && endLatLng) {
+            updateFindBtnState(true, 'Find Best Fuel Stops');
+            drawRouteAndFetch();
+        }
+    }
 
     function escTripHtml(str) {
         return String(str == null ? '' : str).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1677,8 +1837,25 @@ window.showCustomToast = function(msg, type = 'success') {
         return (price != null && !isNaN(num) && num > 0) ? `₱${num.toFixed(2)}` : 'No price';
     }
 
+    function buildStopActionButtons(station) {
+        const encName = encodeURIComponent(station.name || 'Gas Station');
+        return `
+            <div style="display:flex; gap:8px; margin-top:10px;">
+                <button type="button" onclick="window.navigatePlanTripStop(${station.lat}, ${station.lng}, '${encName}', false)"
+                        style="flex:1; padding:8px 10px; border:0; border-radius:6px; background:#22c55e; color:#000; font-weight:700; font-size:12px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px;">
+                    <i class="fa-solid fa-diamond-turn-right"></i> Drive to Station
+                </button>
+                <button type="button" onclick="window.navigatePlanTripStop(${station.lat}, ${station.lng}, '${encName}', true)"
+                        style="flex:1; padding:8px 10px; border:1px solid #3b82f6; border-radius:6px; background:rgba(59,130,246,0.15); color:#60a5fa; font-weight:700; font-size:12px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px;">
+                    <i class="fa-solid fa-route"></i> Full Trip via Stop
+                </button>
+            </div>`;
+    }
+
     async function drawRouteAndFetch() {
-        findBtn.textContent = 'Calculating...'; findBtn.disabled = true; resultsDiv.classList.add('hidden'); stationsLayer.clearLayers();
+        updateFindBtnState(false, 'Calculating...');
+        resultsDiv.classList.add('hidden');
+        stationsLayer.clearLayers();
         if (routePolyline) tripMap.removeLayer(routePolyline);
         window.tripMapInstance = tripMap;
         try {
@@ -1691,18 +1868,23 @@ window.showCustomToast = function(msg, type = 'success') {
             findBtn.textContent = 'Analyzing Fuel...';
             const apiRes = await fetch('api/plan_trip.php', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ route: routeCoords }) });
             const apiData = await apiRes.json();
-            if (!apiData.success) throw new Error('API error');
-            
+            if (!apiData.success) throw new Error(apiData.message || 'API error');
+
             const sd = apiData.smart_data;
             const nearest = apiData.nearest || null;
             const cheapest = apiData.cheapest || apiData.best_value || null;
             const sameStation = Boolean(nearest && cheapest && nearest.id === cheapest.id);
 
             resultsDiv.innerHTML = `
-                <div style="background:rgba(59,130,246,0.1); border:1px solid #3b82f6; padding:10px; border-radius:8px; margin-bottom:12px; font-size:12px; color:#fff; display:flex; justify-content:space-between;">
-                    <div><i class="fa-solid fa-gas-pump" style="color:#3b82f6;"></i> <b>Fuel:</b> ${sd.current_fuel_pct}%</div>
-                    <div><i class="fa-solid fa-road" style="color:#3b82f6;"></i> <b>Max Range:</b> ${sd.max_safe_range_km} km</div>
+                <div style="background:rgba(59,130,246,0.1); border:1px solid #3b82f6; padding:10px; border-radius:8px; margin-bottom:10px; font-size:12px; color:#fff; display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                    <div><i class="fa-solid fa-route" style="color:#3b82f6;"></i> <b>Trip:</b> ${totalDistance} km</div>
+                    <div><i class="fa-solid fa-gas-pump" style="color:#3b82f6;"></i> <b>Fuel:</b> ${sd.current_fuel_pct}%${sd.fuel_is_live ? ' (Live)' : ' (Last)'}</div>
+                    <div><i class="fa-solid fa-road" style="color:#3b82f6;"></i> <b>Safe Range:</b> ${sd.max_safe_range_km} km</div>
                 </div>
+                ${sd.needs_refuel ? `
+                <div style="background:rgba(234,179,8,0.12); border:1px solid #eab308; color:#fde047; padding:9px 12px; border-radius:8px; margin-bottom:12px; font-size:12px; line-height:1.4;">
+                    <i class="fa-solid fa-triangle-exclamation"></i> <b>Refuel stop recommended:</b> Trip (${totalDistance} km) exceeds your safe range (${sd.max_safe_range_km} km with 15% reserve).
+                </div>` : ''}
             `;
 
             if (nearest) {
@@ -1714,18 +1896,19 @@ window.showCustomToast = function(msg, type = 'success') {
                         className: 'trip-custom-marker', iconSize: [26, 26], iconAnchor: [13, 13]
                     }),
                     zIndexOffset: 1000
-                }).addTo(stationsLayer).bindPopup(`<b>${popupTitle}</b><br>${fmtTripPrice(n.cheapest_price)}`);
+                }).addTo(stationsLayer).bindPopup(`<b>${popupTitle}</b><br>${fmtTripPrice(n.cheapest_price)} · ${n.distance_from_start} km`);
 
                 resultsDiv.innerHTML += `
                     <div id="nearestRecommendation" style="background:rgba(59,130,246,0.1); border:1px solid #3b82f6; border-radius:8px; padding:12px; margin-bottom:12px;">
-                        <div style="font-size:11px; font-weight:700; color:#3b82f6; text-transform:uppercase; margin-bottom:4px;"><i class="fa-solid fa-star"></i> Nearest Station</div>
+                        <div style="font-size:11px; font-weight:700; color:#3b82f6; text-transform:uppercase; margin-bottom:4px;"><i class="fa-solid fa-star"></i> Nearest Station${n.reachable === false ? ' (Beyond Safe Range)' : ''}</div>
                         <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" onclick="window.tripMapInstance.flyTo([${n.lat}, ${n.lng}], 16)">
                             <div>
                                 <strong style="font-size:14px; color:#fff;">${escTripHtml(n.name)}</strong>
-                                <div style="font-size:11px; color:var(--text-muted);">${n.distance_from_start} km away${n.fuel_name ? ' · ' + escTripHtml(n.fuel_name) : ''}</div>
+                                <div style="font-size:11px; color:var(--text-muted);">${n.distance_from_start} km along route${n.fuel_name ? ' · ' + escTripHtml(n.fuel_name) : ''}</div>
                             </div>
                             <div style="text-align:right;"><strong style="color:#3b82f6; font-size:16px;">${fmtTripPrice(n.cheapest_price)}</strong></div>
                         </div>
+                        ${buildStopActionButtons(n)}
                     </div>
                 `;
             }
@@ -1739,7 +1922,7 @@ window.showCustomToast = function(msg, type = 'success') {
                             className: 'trip-custom-marker', iconSize: [26, 26], iconAnchor: [13, 13]
                         }),
                         zIndexOffset: 999
-                    }).addTo(stationsLayer).bindPopup(`<b>🏷️ CHEAPEST: ${escTripHtml(c.name)}</b><br>${fmtTripPrice(c.cheapest_price)}`);
+                    }).addTo(stationsLayer).bindPopup(`<b>🏷️ CHEAPEST: ${escTripHtml(c.name)}</b><br>${fmtTripPrice(c.cheapest_price)} · ${c.distance_from_start} km`);
                 }
 
                 resultsDiv.innerHTML += `
@@ -1750,10 +1933,11 @@ window.showCustomToast = function(msg, type = 'success') {
                         <div style="display:flex; justify-content:space-between; align-items:center; cursor:pointer;" onclick="window.tripMapInstance.flyTo([${c.lat}, ${c.lng}], 16)">
                             <div>
                                 <strong style="font-size:14px; color:#fff;">${escTripHtml(c.name)}</strong>
-                                <div style="font-size:11px; color:var(--text-muted);">${c.distance_from_start} km away${c.fuel_name ? ' · ' + escTripHtml(c.fuel_name) : ''}</div>
+                                <div style="font-size:11px; color:var(--text-muted);">${c.distance_from_start} km along route${c.fuel_name ? ' · ' + escTripHtml(c.fuel_name) : ''}</div>
                             </div>
                             <div style="text-align:right;"><strong style="color:#eab308; font-size:16px;">${fmtTripPrice(c.cheapest_price)}</strong></div>
                         </div>
+                        ${buildStopActionButtons(c)}
                     </div>
                 `;
             }
@@ -1764,11 +1948,11 @@ window.showCustomToast = function(msg, type = 'success') {
                 return !isNearest && !isCheapest;
             });
 
-            resultsDiv.innerHTML += `<h4 style="font-size:14px; margin-bottom:12px; color:var(--text-muted);">Other Stations Along Route</h4><div id="planTripList" style="display:flex; flex-direction:column; gap:10px; max-height:200px; overflow-y:auto;"></div>`;
-            
+            resultsDiv.innerHTML += `<h4 style="font-size:14px; margin-bottom:12px; color:var(--text-muted);">Other Stations Along Route</h4><div id="planTripList" style="display:flex; flex-direction:column; gap:10px; max-height:220px; overflow-y:auto;"></div>`;
+
             const listDiv = document.getElementById('planTripList');
             if (otherStations.length === 0) {
-                listDiv.innerHTML = `<p style="font-size:13px; color:var(--text-muted); text-align:center;">${nearest || cheapest ? 'No other stations found on this route.' : 'No stations found along this route.'}</p>`;
+                listDiv.innerHTML = `<p style="font-size:13px; color:var(--text-muted); text-align:center;">${nearest || cheapest ? 'No other stations found on this route.' : 'No stations found within 500m of this route.'}</p>`;
             } else {
                 otherStations.forEach(s => {
                     L.marker([s.lat, s.lng], {
@@ -1776,21 +1960,26 @@ window.showCustomToast = function(msg, type = 'success') {
                             html: `<div style="background:#22c55e; width:22px; height:22px; box-sizing:border-box; border-radius:50%; border:2px solid #fff; box-shadow:0 2px 6px rgba(0,0,0,0.4); display:flex; align-items:center; justify-content:center;"><i class="fas fa-gas-pump" style="font-size:10px; color:#fff;"></i></div>`,
                             className: 'trip-custom-marker', iconSize: [22, 22], iconAnchor: [11, 11]
                         })
-                    }).addTo(stationsLayer).bindPopup(`<b>${escTripHtml(s.name)}</b><br>${fmtTripPrice(s.cheapest_price)}`);
+                    }).addTo(stationsLayer).bindPopup(`<b>${escTripHtml(s.name)}</b><br>${fmtTripPrice(s.cheapest_price)} · ${s.distance_from_start} km`);
                 });
                 listDiv.innerHTML = otherStations.map(s => `
-                    <div style="background:var(--bg-input); border:1px solid var(--border-light); border-radius:8px; padding:12px; cursor:pointer;" onclick="window.tripMapInstance.flyTo([${s.lat}, ${s.lng}], 16)">
-                        <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                            <div><strong style="font-size:14px; color:#fff;">${escTripHtml(s.name)}</strong><div style="font-size:11px; color:var(--text-muted);">${s.distance_from_start} km away</div></div>
+                    <div style="background:var(--bg-input); border:1px solid var(--border-light); border-radius:8px; padding:12px;">
+                        <div style="display:flex; justify-content:space-between; align-items:flex-start; cursor:pointer;" onclick="window.tripMapInstance.flyTo([${s.lat}, ${s.lng}], 16)">
+                            <div><strong style="font-size:14px; color:#fff;">${escTripHtml(s.name)}</strong><div style="font-size:11px; color:var(--text-muted);">${s.distance_from_start} km along route${s.reachable === false ? ' · Beyond safe range' : ''}</div></div>
                             <div style="text-align:right;"><strong style="color:#22c55e; font-size:16px;">${fmtTripPrice(s.cheapest_price)}</strong><div style="font-size:10px; color:var(--text-muted);">${escTripHtml(s.fuel_name || '')}</div></div>
                         </div>
+                        ${buildStopActionButtons(s)}
                     </div>
                 `).join('');
             }
             instruction.innerHTML = `<i class="fa-solid fa-route"></i> Route Found (${totalDistance} km)`;
-            resultsDiv.classList.remove('hidden'); findBtn.textContent = 'Route Found'; window.tripMapInstance = tripMap;
+            resultsDiv.classList.remove('hidden');
+            updateFindBtnState(true, 'Recalculate Route');
+            window.tripMapInstance = tripMap;
         } catch (err) {
-            console.error(err); instruction.innerHTML = `<i class="fa-solid fa-triangle-exclamation" style="color:#ef4444;"></i> Failed to calculate.`; findBtn.textContent = 'Retry Route'; findBtn.disabled = false;
+            console.error(err);
+            instruction.innerHTML = `<i class="fa-solid fa-triangle-exclamation" style="color:#ef4444;"></i> Failed to calculate route.`;
+            updateFindBtnState(true, 'Retry Route');
         }
     }
 
@@ -1802,7 +1991,7 @@ window.showCustomToast = function(msg, type = 'success') {
         startInput.value = ''; endInput.value = '';
         instruction.innerHTML = `<i class="fa-solid fa-location-dot"></i> Tap on the map to set your <b>Starting Point</b>`;
         resultsDiv.classList.add('hidden'); resultsDiv.innerHTML = '';
-        findBtn.textContent = 'Find Best Fuel Stops'; findBtn.disabled = false;
+        updateFindBtnState(false, 'Find Best Fuel Stops');
         tripMap.setView([10.3157, 123.8854], 12);
     });
 })();

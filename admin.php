@@ -1,8 +1,18 @@
 <?php
 session_start();
-require_once 'config/database.php';
+require_once __DIR__ . '/BackEnd/config/database.php';
 
-// Protect the page
+// Protect the page (allow ?logout=1 to clear session cleanly even if token expired)
+if (isset($_GET['logout'])) {
+    if (!empty($_SESSION['user_id'])) {
+        release_user_session_lock($pdo, (int)$_SESSION['user_id']);
+    }
+    $_SESSION = [];
+    session_destroy();
+    header('Location: index.php');
+    exit;
+}
+
 if (!isset($_SESSION['user_role']) || $_SESSION['user_role'] !== 'admin') {
     header('Location: index.php');
     exit;
@@ -11,12 +21,6 @@ if (!isset($_SESSION['user_role']) || $_SESSION['user_role'] !== 'admin') {
 // CSRF token for admin CRUD actions
 if (empty($_SESSION['admin_csrf'])) {
     $_SESSION['admin_csrf'] = bin2hex(random_bytes(32));
-}
-
-if (isset($_GET['logout'])) {
-    session_destroy();
-    header('Location: index.php');
-    exit;
 }
 
 $currency = '₱';
