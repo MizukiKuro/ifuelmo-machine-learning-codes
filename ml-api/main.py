@@ -124,9 +124,10 @@ def health() -> dict:
 # ------------------------------------------------------------
 @app.post("/predict/consumption", dependencies=[Depends(verify_api_key)])
 def predict_consumption(req: ConsumptionPredictRequest) -> dict:
+    # Keep only realistic motorcycle consumption samples (12.5 - 100 km/L, >= 250m)
     rows = [
         r for r in req.training_rows
-        if r.distance_km > 0 and 0.005 <= r.consumption_rate <= 0.25
+        if r.distance_km >= 0.25 and 0.010 <= r.consumption_rate <= 0.080
     ]
 
     if len(rows) >= 10:
@@ -153,15 +154,18 @@ def predict_consumption(req: ConsumptionPredictRequest) -> dict:
         mode = "random_forest"
         model_name = "Random Forest Regression"
     elif len(rows) > 0:
-        rate = float(np.mean([r.consumption_rate for r in rows]))
-        mode = "sample_mean_fallback"
-        model_name = "Random Forest Regression (Warmup Mean)"
+        sample_mean = float(np.mean([r.consumption_rate for r in rows]))
+        # Blend small sample sizes with 0.025 L/km (~40 km/L) motorcycle baseline
+        weight = len(rows) / 10.0
+        rate = (weight * sample_mean) + ((1.0 - weight) * 0.025)
+        mode = "blended_warmup"
+        model_name = "Random Forest Regression (Warmup)"
     else:
         rate = 0.025  # ~40 km/L motorcycle baseline
         mode = "baseline_fallback"
         model_name = "Random Forest Regression (Baseline)"
 
-    rate = float(np.clip(rate, 0.008, 0.25))
+    rate = float(np.clip(rate, 0.012, 0.075))
     est_range_km = round(req.current_fuel_liters / rate, 2) if req.current_fuel_liters > 0 else 0.0
 
     return {
