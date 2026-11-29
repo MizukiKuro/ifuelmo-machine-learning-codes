@@ -93,8 +93,23 @@ class PriceForecastRequest(BaseModel):
 
 
 # ------------------------------------------------------------
-# Health check
+# Root & Health check
 # ------------------------------------------------------------
+@app.get("/")
+def root() -> dict:
+    return {
+        "status": "ok",
+        "service": "ifuelmo-ml-api",
+        "docs": "/docs",
+        "health": "/health",
+        "endpoints": [
+            "POST /predict/consumption",
+            "POST /detect/anomaly",
+            "POST /predict/price-trend",
+        ],
+    }
+
+
 @app.get("/health")
 def health() -> dict:
     return {
