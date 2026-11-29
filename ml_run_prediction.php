@@ -74,10 +74,14 @@ try {
     $currentLiters = ($fuelPct / 100.0) * $tankLiters;
     $trainingRows = ml_build_training_rows($pdo, $userId, $deviceId, $tankLiters);
 
-    $hasSensorRows = false;
-    $segCountStmt = $pdo->prepare("SELECT COUNT(*) FROM trip_segments WHERE user_id = ? AND device_id = ? AND distance_km > 0");
-    $segCountStmt->execute([$userId, $deviceId]);
-    if ((int)$segCountStmt->fetchColumn() > 0) $hasSensorRows = true;
+    $realCountStmt = $pdo->prepare("
+        SELECT COUNT(*) FROM trip_segments
+        WHERE user_id = ? AND device_id = ?
+          AND distance_km >= 0.25 AND consumption_pct_per_km IS NOT NULL
+    ");
+    $realCountStmt->execute([$userId, $deviceId]);
+    $realTripSamples = (int)$realCountStmt->fetchColumn();
+    $hasSensorRows = $realTripSamples > 0;
 
     $latestRow = !empty($trainingRows) ? end($trainingRows) : null;
     $payload = [
@@ -116,12 +120,20 @@ try {
         $userId, $deviceId, $rate, round($currentLiters, 3), $estRange, $modelName, $source
     ]);
 
+    $lowConfidence = ($realTripSamples < 10) || ($source !== 'SENSOR');
+    $confidenceNote = $lowConfidence
+        ? "Insufficient real travel data ({$realTripSamples}/10 segments ≥ 250m). Prediction may be off until more rides with IoT ON are recorded."
+        : null;
+
     echo json_encode([
         'success'                    => true,
         'id'                         => (int)$pdo->lastInsertId(),
         'mode'                       => $mlRes['mode'] ?? 'random_forest',
         'model_name'                 => $modelName,
         'training_samples'           => (int)($mlRes['training_samples'] ?? count($trainingRows)),
+        'real_trip_samples'          => $realTripSamples,
+        'low_confidence'             => $lowConfidence,
+        'confidence_note'            => $confidenceNote,
         'predicted_consumption_rate' => $rate,
         'current_fuel_liters'        => round($currentLiters, 3),
         'estimated_range_km'         => $estRange,

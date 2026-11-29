@@ -49,15 +49,39 @@ if ($gpsLat < -90 || $gpsLat > 90 || $gpsLng < -180 || $gpsLng > 180) {
 
 try {
     $check = $pdo->prepare("
-        SELECT id FROM devices
+        SELECT id, data_channel_id, data_read_key FROM devices
         WHERE id = ? AND owner_id = ? AND status = 'registered'
         LIMIT 1
     ");
     $check->execute([$deviceId, $userId]);
-    if (!$check->fetch()) {
+    $deviceRow = $check->fetch(PDO::FETCH_ASSOC);
+    if (!$deviceRow) {
         http_response_code(403);
         echo json_encode(['error' => 'Device not found for this user']);
         exit;
+    }
+
+    // Only record trips when the ESP32 IoT device is actively online (<= 60s old)
+    if (!FUEL_TEST_MODE) {
+        $chId = trim((string)($deviceRow['data_channel_id'] ?? ''));
+        $rKey = trim((string)($deviceRow['data_read_key'] ?? ''));
+        if ($chId === '' || $rKey === '') {
+            echo json_encode(['status' => 'skipped', 'reason' => 'device_offline']);
+            exit;
+        }
+        $tsUrl = 'https://api.thingspeak.com/channels/' . rawurlencode($chId)
+               . '/fields/1/last.json?api_key=' . rawurlencode($rKey);
+        $ctx = stream_context_create(['http' => ['timeout' => 3]]);
+        $tsRaw = @file_get_contents($tsUrl, false, $ctx);
+        $tsData = $tsRaw ? json_decode($tsRaw, true) : null;
+        $tsTime = !empty($tsData['created_at']) ? strtotime($tsData['created_at']) : false;
+        if (!$tsData || !$tsTime || (time() - $tsTime) > 60) {
+            echo json_encode(['status' => 'skipped', 'reason' => 'device_offline']);
+            exit;
+        }
+        if (isset($tsData['field1']) && is_numeric($tsData['field1'])) {
+            $fuelPctIn = (float)$tsData['field1'];
+        }
     }
 
     $prevStmt = $pdo->prepare("
@@ -125,10 +149,10 @@ try {
     }
 
     $consumption = null;
-    if ($prev && $distanceKm !== null && $distanceKm >= 0.005) {
+    if ($prev && $distanceKm !== null && $distanceKm >= 0.25) {
         $fuelDrop = (float)$prev['fuel_percentage'] - $fuelPct;
-        if ($fuelDrop > 0) {
-            $consumption = min($fuelDrop / $distanceKm, 100.0);
+        if ($fuelDrop >= 0.5) {
+            $consumption = min($fuelDrop / $distanceKm, 10.0);
         }
     }
 

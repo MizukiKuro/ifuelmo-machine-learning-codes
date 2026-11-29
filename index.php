@@ -277,17 +277,26 @@ if ($isLoggedIn && $device) {
 
 // ---------- ML history ----------
 $mlHistory = [];
+$realTripSamples = 0;
 if ($isLoggedIn && $device) {
     try {
         $mlStmt = $pdo->prepare("
             SELECT predicted_consumption_rate, current_fuel_liters,
-                   estimated_range_km, data_source, created_at
+                   estimated_range_km, data_source, model_name, created_at
             FROM ml_predictions
             WHERE user_id = ? AND device_id = ?
             ORDER BY id DESC LIMIT 10
         ");
         $mlStmt->execute([(int)$_SESSION['user_id'], (int)$device['id']]);
         $mlHistory = $mlStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $segCnt = $pdo->prepare("
+            SELECT COUNT(*) FROM trip_segments
+            WHERE user_id = ? AND device_id = ?
+              AND distance_km >= 0.25 AND consumption_pct_per_km IS NOT NULL
+        ");
+        $segCnt->execute([(int)$_SESSION['user_id'], (int)$device['id']]);
+        $realTripSamples = (int)$segCnt->fetchColumn();
     } catch (PDOException $e) { $mlHistory = []; }
 }
 
@@ -438,6 +447,7 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                     <span>Tank Capacity: <span id="dashTankCapacity"><?= number_format($activeTankLiters, 1) ?></span> L</span>
                     <span><i class="fa-solid fa-rotate-right"></i> <span id="dashLastSync">Just now</span></span>
                 </div>
+                <div id="dashMlNotice" class="hidden" style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(234,179,8,0.12); border:1px solid rgba(234,179,8,0.35); color:#fde047; font-size:11px; line-height:1.4;"></div>
             </div>
 
             <button type="button" onclick="window.recommendRefuelStop()"
@@ -515,6 +525,13 @@ $_SESSION['pair_csrf'] = bin2hex(random_bytes(32));
                     </button>
                     <?php endif; ?>
                 </div>
+                <?php if ($device && $realTripSamples < 10): ?>
+                    <div style="margin:10px 0 12px; padding:10px 12px; border-radius:8px; background:rgba(234,179,8,0.12); border:1px solid rgba(234,179,8,0.35); color:#fde047; font-size:12px; line-height:1.45;">
+                        <i class="fa-solid fa-triangle-exclamation"></i>
+                        <strong>Low Training Data (<?= $realTripSamples ?>/10 real segments):</strong>
+                        ML predictions are still shown below, but values may be slightly high or off because the model is using baseline/warmup data. Keep the ESP32 ON while riding (Gas Station Finder open) to record real trips ≥ 250 m.
+                    </div>
+                <?php endif; ?>
                 <?php if (empty($mlHistory)): ?>
                     <p style="padding:20px;color:#8b92a5;text-align:center;">No ML predictions yet. Upload one via ml_import_prediction.php.</p>
                 <?php else: ?>
@@ -2173,9 +2190,12 @@ window.showCustomToast = function(msg, type = 'success') {
                 throw new Error(data.message || 'Prediction failed.');
             }
             if (window.showCustomToast) {
-                window.showCustomToast(`AI Prediction: ${Number(data.predicted_consumption_rate).toFixed(4)} L/km (~${Math.round(data.estimated_range_km)} km range)`, 'success');
+                const msg = data.low_confidence
+                    ? `AI Prediction: ${Number(data.predicted_consumption_rate).toFixed(4)} L/km (~${Math.round(data.estimated_range_km)} km) — Baseline/low trip data.`
+                    : `AI Prediction: ${Number(data.predicted_consumption_rate).toFixed(4)} L/km (~${Math.round(data.estimated_range_km)} km range)`;
+                window.showCustomToast(msg, 'success');
             }
-            setTimeout(() => window.location.reload(), 900);
+            setTimeout(() => window.location.reload(), 1200);
         } catch (err) {
             if (window.showCustomToast) {
                 window.showCustomToast(err.message || 'Unable to run AI prediction.', 'error');

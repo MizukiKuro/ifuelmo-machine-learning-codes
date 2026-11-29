@@ -46,14 +46,35 @@ try {
         exit;
     }
 
+    $segStmt = $pdo->prepare("
+        SELECT COUNT(*) FROM trip_segments
+        WHERE user_id = ? AND device_id = ?
+          AND distance_km >= 0.25 AND consumption_pct_per_km IS NOT NULL
+    ");
+    $segStmt->execute([$userId, (int)$device['id']]);
+    $realSamples = (int)$segStmt->fetchColumn();
+
+    $modelName = (string)($row['model_name'] ?? '');
+    $lowConfidence = ($realSamples < 10)
+        || ($row['data_source'] !== 'SENSOR')
+        || (stripos($modelName, 'Baseline') !== false)
+        || (stripos($modelName, 'Warmup') !== false);
+
+    $confidenceNote = $lowConfidence
+        ? "Insufficient real riding data ({$realSamples}/10 segments ≥ 250m). Estimated range uses baseline/warmup and may be slightly high or off until more real trips are recorded."
+        : null;
+
     echo json_encode([
         'available'                  => true,
         'id'                         => (int)$row['id'],
         'predicted_consumption_rate' => (float)$row['predicted_consumption_rate'],
         'current_fuel_liters'        => (float)$row['current_fuel_liters'],
         'estimated_range_km'         => (float)$row['estimated_range_km'],
-        'model_name'                 => $row['model_name'],
+        'model_name'                 => $modelName,
         'data_source'                => $row['data_source'],
+        'real_trip_samples'          => $realSamples,
+        'low_confidence'             => $lowConfidence,
+        'confidence_note'            => $confidenceNote,
         'created_at'                 => $row['created_at'],
     ]);
 

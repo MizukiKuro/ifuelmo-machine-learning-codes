@@ -10,6 +10,7 @@
     const tankCapEl = document.getElementById('dashTankCapacity');
     const lastSyncEl = document.getElementById('dashLastSync');
     const lowFuelBanner = document.getElementById('lowFuelBanner');
+    const mlNoticeEl = document.getElementById('dashMlNotice');
 
     const offlineModal = document.getElementById('offlineModal');
     const closeModalBtn = document.getElementById('closeModalBtn');
@@ -163,7 +164,18 @@
             const data = await res.json();
             if (data && data.available !== false && Number(data.predicted_consumption_rate) > 0) {
                 mlRate = Number(data.predicted_consumption_rate);
+                if (mlNoticeEl) {
+                    if (data.low_confidence && data.confidence_note) {
+                        mlNoticeEl.textContent = '⚠ ' + data.confidence_note;
+                        mlNoticeEl.classList.remove('hidden');
+                    } else {
+                        mlNoticeEl.classList.add('hidden');
+                    }
+                }
                 if (lastValidData.liters) updateUI(lastValidData.percent, lastValidData.liters, lastValidData.capacity, badge ? badge.classList.contains('online') : true);
+            } else if (mlNoticeEl) {
+                mlNoticeEl.textContent = '⚠ No ML prediction yet — range uses default fallback until enough riding data is recorded.';
+                mlNoticeEl.classList.remove('hidden');
             }
         } catch (e) { /* silent */ }
     }
