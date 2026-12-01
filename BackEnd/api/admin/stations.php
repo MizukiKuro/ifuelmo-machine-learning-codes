@@ -20,13 +20,29 @@ function check_admin_csrf() {
 
 function attach_prices(PDO $pdo, array &$rows): void {
     if (empty($rows)) return;
-    $ids = array_column($rows, 'id');
+    $ids = array_values(array_unique(array_map('intval', array_column($rows, 'id'))));
+    $ids = array_values(array_filter($ids, fn($id) => $id > 0));
+    if (empty($ids)) {
+        foreach ($rows as &$row) {
+            $row['prices'] = [];
+            $row['fuel_count'] = 0;
+        }
+        unset($row);
+        return;
+    }
     $in  = implode(',', array_fill(0, count($ids), '?'));
     $stmt = $pdo->prepare("
-        SELECT fp.station_id, ft.key_name AS fuel, ft.display_name, fp.price, fp.updated_at
+        SELECT fp.station_id,
+               fp.fuel_type_id,
+               COALESCE(ft.key_name, CONCAT('fuel_', fp.fuel_type_id)) AS fuel,
+               COALESCE(ft.display_name, CONCAT('Fuel #', fp.fuel_type_id)) AS display_name,
+               fp.price,
+               fp.updated_at
         FROM fuel_prices fp
-        JOIN fuel_types ft ON ft.id = fp.fuel_type_id
+        LEFT JOIN fuel_types ft ON ft.id = fp.fuel_type_id
         WHERE fp.station_id IN ($in)
+          AND fp.price > 0
+        ORDER BY COALESCE(ft.sort_order, fp.fuel_type_id), fp.price ASC
     ");
     $stmt->execute($ids);
     $byStation = [];
@@ -41,6 +57,7 @@ function attach_prices(PDO $pdo, array &$rows): void {
 }
 
 try {
+    ensure_ifuelmo_schema_integrity($pdo);
 
     // ---------- GET ----------
     if ($method === 'GET') {
@@ -109,26 +126,42 @@ try {
             admin_json(['success' => false, 'message' => 'Name, address, and valid lat/lng are required.'], 422);
         }
 
+        $pdo->beginTransaction();
         $stmt = $pdo->prepare("
             INSERT INTO stations (name, brand, address, description, lat, lng, status, created_by)
             VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
         ");
         $stmt->execute([$name, $brand ?: null, $address, $desc ?: null, $lat, $lng, $adminId]);
         $id = (int)$pdo->lastInsertId();
+        if ($id <= 0) {
+            throw new RuntimeException('Failed to create station ID.');
+        }
 
-        // Optionally prices array {fuel_type_id: price}
         if (!empty($b['prices']) && is_array($b['prices'])) {
             $ins = $pdo->prepare("
-                INSERT INTO fuel_prices (station_id, fuel_type_id, price, updated_by)
-                VALUES (?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE price = VALUES(price), updated_by = VALUES(updated_by)
+                INSERT INTO fuel_prices (station_id, fuel_type_id, price, price_source, is_manual_override, updated_by)
+                VALUES (?, ?, ?, 'admin_manual', 1, ?)
+                ON DUPLICATE KEY UPDATE
+                    price = VALUES(price),
+                    price_source = 'admin_manual',
+                    is_manual_override = 1,
+                    updated_by = VALUES(updated_by)
+            ");
+            $hist = $pdo->prepare("
+                INSERT INTO fuel_price_history
+                    (station_id, fuel_type_id, old_price, new_price, changed_by, change_source)
+                VALUES (?, ?, NULL, ?, ?, 'admin_direct')
             ");
             foreach ($b['prices'] as $fuelId => $priceVal) {
-                if (is_numeric($priceVal) && $priceVal > 0) {
-                    $ins->execute([$id, (int)$fuelId, (float)$priceVal, $adminId]);
+                $fid = (int)$fuelId;
+                if ($fid > 0 && is_numeric($priceVal) && (float)$priceVal > 0) {
+                    $newPrice = round((float)$priceVal, 2);
+                    $ins->execute([$id, $fid, $newPrice, $adminId]);
+                    $hist->execute([$id, $fid, $newPrice, $adminId]);
                 }
             }
         }
+        $pdo->commit();
 
         audit_log($pdo, $adminId, 'station.create', 'station', $id, ['name' => $name]);
         admin_json(['success' => true, 'id' => $id]);
@@ -154,31 +187,45 @@ try {
             admin_json(['success' => false, 'message' => 'Invalid fields'], 422);
         }
 
+        $pdo->beginTransaction();
         $pdo->prepare("
             UPDATE stations
             SET name=?, brand=?, address=?, description=?, lat=?, lng=?, status=?
             WHERE id=?
         ")->execute([$name, $brand ?: null, $address, $desc ?: null, $lat, $lng, $status, $id]);
 
-        // Prices (upsert from {fuel_type_id: price})
         if (!empty($b['prices']) && is_array($b['prices'])) {
+            $oldStmt = $pdo->prepare("SELECT price FROM fuel_prices WHERE station_id=? AND fuel_type_id=? LIMIT 1");
             $ins = $pdo->prepare("
-                INSERT INTO fuel_prices (station_id, fuel_type_id, price, updated_by)
-                VALUES (?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE price = VALUES(price), updated_by = VALUES(updated_by)
+                INSERT INTO fuel_prices (station_id, fuel_type_id, price, price_source, is_manual_override, updated_by)
+                VALUES (?, ?, ?, 'admin_manual', 1, ?)
+                ON DUPLICATE KEY UPDATE
+                    price = VALUES(price),
+                    price_source = 'admin_manual',
+                    is_manual_override = 1,
+                    updated_by = VALUES(updated_by)
             ");
             $hist = $pdo->prepare("
                 INSERT INTO fuel_price_history
                     (station_id, fuel_type_id, old_price, new_price, changed_by, change_source)
-                VALUES (?, ?, NULL, ?, ?, 'admin_direct')
+                VALUES (?, ?, ?, ?, ?, 'admin_direct')
             ");
             foreach ($b['prices'] as $fuelId => $priceVal) {
-                if (is_numeric($priceVal) && $priceVal > 0) {
-                    $ins->execute([$id, (int)$fuelId, (float)$priceVal, $adminId]);
-                    $hist->execute([$id, (int)$fuelId, (float)$priceVal, $adminId]);
+                $fid = (int)$fuelId;
+                if ($fid > 0 && is_numeric($priceVal) && (float)$priceVal > 0) {
+                    $newPrice = round((float)$priceVal, 2);
+                    $oldStmt->execute([$id, $fid]);
+                    $oldRaw = $oldStmt->fetchColumn();
+                    $oldPrice = $oldRaw !== false ? (float)$oldRaw : null;
+
+                    $ins->execute([$id, $fid, $newPrice, $adminId]);
+                    if ($oldPrice === null || abs($oldPrice - $newPrice) > 0.001) {
+                        $hist->execute([$id, $fid, $oldPrice, $newPrice, $adminId]);
+                    }
                 }
             }
         }
+        $pdo->commit();
 
         audit_log($pdo, $adminId, 'station.update', 'station', $id, ['name' => $name]);
         admin_json(['success' => true]);

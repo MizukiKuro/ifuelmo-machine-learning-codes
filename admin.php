@@ -285,7 +285,43 @@ $adminName = $_SESSION['user_name'] ?? 'Admin';
         <div id="pagePrices" class="page">
         <div class="page-content">
             <h1 class="greeting">Fuel Price Management</h1>
+
+            <div class="main-card" style="margin-bottom:18px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
+                    <div>
+                        <h3 style="margin:0 0 4px;">Online Baseline Price Sync (Hybrid)</h3>
+                        <p style="margin:0; font-size:0.86rem; color:var(--text-muted,#64748b);">
+                            Fetch Philippines benchmark pump prices online, adjust if needed for Cebu stations, and apply without overwriting manually edited station prices.
+                        </p>
+                    </div>
+                    <button type="button" id="btnFetchOnlinePrices" class="btn-outline" onclick="Admin.fetchOnlinePricesPreview()">
+                        <i class="fa-solid fa-cloud-arrow-down"></i> Fetch Online Prices
+                    </button>
+                </div>
+
+                <div id="onlineSyncMeta" style="font-size:0.84rem; color:var(--text-muted,#64748b); padding:8px 12px; border-radius:8px; background:rgba(148,163,184,0.1); margin-bottom:12px;">
+                    Click <strong>Fetch Online Prices</strong> to load online Philippines benchmark prices and Cebu station coverage.
+                </div>
+
+                <div id="onlineSyncInputs" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-bottom:14px;"></div>
+
+                <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                    <select id="onlineSyncMode" class="input-inline" style="flex:1; min-width:240px;">
+                        <option value="update_unlocked">Update online-synced &amp; missing rows (protect manual overrides)</option>
+                        <option value="fill_missing">Fill missing station prices only (keep all existing)</option>
+                        <option value="overwrite_all">Overwrite ALL stations &amp; unlock manual overrides</option>
+                    </select>
+                    <button type="button" id="btnApplyOnlineSync" class="btn-primary" onclick="Admin.applyOnlinePricesSync()">
+                        <i class="fa-solid fa-rotate"></i> Apply Sync to Stations
+                    </button>
+                </div>
+            </div>
+
             <div class="main-card">
+                <h3 style="margin:0 0 6px;">Manual Station Price Override</h3>
+                <p style="margin:0 0 12px; font-size:0.86rem; color:var(--text-muted,#64748b);">
+                    Saving a price below locks that station fuel row as a manual override so online sync will not overwrite it unless you click <em>Allow Sync</em>.
+                </p>
                 <label>Select station</label>
                 <!-- Ensure this ID is exactly priceStationSelect -->
                 <select id="priceStationSelect" class="input-inline" style="width:100%; margin-bottom:16px;">
@@ -668,7 +704,7 @@ $adminName = $_SESSION['user_name'] ?? 'Admin';
             
             if (id === 'pageDashboard' && window.Admin) Admin.loadDashboard();
             if (id === 'pageStations' && window.Admin) { Admin.initMap(); Admin.loadStations(1); }
-            if (id === 'pagePrices' && window.Admin) Admin.loadPriceDropdown();
+            if (id === 'pagePrices' && window.Admin) { Admin.loadPriceDropdown(); Admin.fetchOnlinePricesPreview(); }
             if (id === 'pageRequests' && window.Admin) Admin.loadRequests(1);
             if (id === 'pageAccounts' && window.UserCRUD) UserCRUD.reload();
             if (id === 'pageDevices' && window.Admin) Admin.loadDevices(1);
@@ -847,7 +883,7 @@ $adminName = $_SESSION['user_name'] ?? 'Admin';
     }
 
 </script>
-<script src="assets/js/admin.js"></script>
+<script src="assets/js/admin.js?v=<?= @filemtime(__DIR__ . '/FrontEnd/assets/js/admin.js') ?: 1 ?>"></script>
 <script src="assets/js/notifications.js"></script>
 <script src="assets/js/admin_users_crud.js"></script>
 </body>

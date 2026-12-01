@@ -117,14 +117,16 @@ try {
             $admins = $adminStmt->fetchAll(PDO::FETCH_COLUMN);
             
             $notifStmt = $pdo->prepare("
-                INSERT INTO notifications (user_id, type, title, body, link)
-                VALUES (?, 'price_request', 'New Fuel Price Suggestion', ?, 'admin.php')
+                INSERT INTO notifications (user_id, type, title, body, message, link)
+                VALUES (?, 'price_request', 'New Fuel Price Suggestion', ?, ?, 'admin.php')
             ");
-            $stationName = $pdo->query("SELECT name FROM stations WHERE id = $stationId")->fetchColumn();
+            $stQ = $pdo->prepare("SELECT name FROM stations WHERE id = ? LIMIT 1");
+            $stQ->execute([$stationId]);
+            $stationName = (string)($stQ->fetchColumn() ?: ('Station #' . $stationId));
             $bodyMsg = "A user suggested $insertedCount price update(s) for $stationName.";
 
             foreach ($admins as $adminId) {
-                $notifStmt->execute([$adminId, $bodyMsg]);
+                $notifStmt->execute([$adminId, $bodyMsg, $bodyMsg]);
             }
         }
 

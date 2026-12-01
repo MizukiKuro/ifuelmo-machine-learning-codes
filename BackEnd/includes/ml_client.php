@@ -5,6 +5,7 @@
 // ============================================================
 require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/schema_repair.php';
 
 function ml_api_base_url(): string
 {
@@ -121,7 +122,7 @@ function ml_build_training_rows(PDO $pdo, int $userId, int $deviceId, float $tan
             WHERE user_id = ? AND device_id = ?
               AND distance_km IS NOT NULL AND distance_km >= 0.05
               AND consumption_pct_per_km IS NOT NULL AND consumption_pct_per_km > 0
-            ORDER BY id DESC LIMIT 300
+            ORDER BY created_at DESC, id DESC LIMIT 300
         ");
         $stmtB->execute([$userId, $deviceId]);
         $segRows = array_reverse($stmtB->fetchAll(PDO::FETCH_ASSOC));
@@ -151,6 +152,244 @@ function ml_build_training_rows(PDO $pdo, int $userId, int $deviceId, float $tan
     } catch (Throwable $e) { /* ignore */ }
 
     return $rows;
+}
+
+/**
+ * Estimates the rider's typical cruising speed (km/h) from recent trip_segments.
+ * Falls back to 28.0 km/h when insufficient moving segments exist.
+ */
+function ml_user_avg_riding_speed_kmh(PDO $pdo, int $userId, int $deviceId): float
+{
+    $fallback = 28.0;
+    try {
+        $stmt = $pdo->prepare("
+            SELECT distance_km, created_at
+            FROM trip_segments
+            WHERE user_id = ? AND device_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT 80
+        ");
+        $stmt->execute([$userId, $deviceId]);
+        $rows = array_reverse($stmt->fetchAll(PDO::FETCH_ASSOC));
+
+        $sumKm = 0.0;
+        $sumHrs = 0.0;
+        $prevTs = null;
+        foreach ($rows as $r) {
+            $ts = strtotime((string)$r['created_at']);
+            $dist = $r['distance_km'] !== null ? (float)$r['distance_km'] : 0.0;
+            if ($prevTs !== null && $ts > $prevTs && $dist >= 0.015) {
+                $dtSec = $ts - $prevTs;
+                if ($dtSec <= 1800) {
+                    $dtHrs = $dtSec / 3600.0;
+                    $spd = $dist / $dtHrs;
+                    if ($spd >= 8.0 && $spd <= 100.0) {
+                        $sumKm += $dist;
+                        $sumHrs += $dtHrs;
+                    }
+                }
+            }
+            $prevTs = $ts;
+        }
+
+        if ($sumKm >= 0.25 && $sumHrs > 0.0) {
+            return round(max(12.0, min(75.0, $sumKm / $sumHrs)), 1);
+        }
+    } catch (Throwable $e) {
+        // Fallback silently
+    }
+    return $fallback;
+}
+
+/**
+ * Compares an ML prediction against recent baseline segments and logs an anomaly notification if >= 25% off.
+ */
+function ml_check_prediction_anomaly(PDO $pdo, int $userId, int $deviceId, int $predictionId, float $predictedRateLPerKm, float $tankLiters): array
+{
+    $B_T = 10; $MIN_T = 3; $DEV = 25.0;
+
+    $baseStmt = $pdo->prepare("
+        SELECT COUNT(*) AS n, COALESCE(AVG(consumption_pct_per_km), 0) AS avg_rate
+        FROM (
+            SELECT consumption_pct_per_km FROM trip_segments
+            WHERE device_id = ?
+              AND consumption_pct_per_km IS NOT NULL
+              AND distance_km >= 0.010
+            ORDER BY created_at DESC, id DESC LIMIT ?
+        ) t
+    ");
+    $baseStmt->execute([$deviceId, $B_T * 20]);
+    $base = $baseStmt->fetch(PDO::FETCH_ASSOC);
+
+    $n = (int)($base['n'] ?? 0);
+    $baselinePctPerKm = (float)($base['avg_rate'] ?? 0.0);
+
+    if ($n < $MIN_T || $baselinePctPerKm <= 0) {
+        return ['success' => true, 'created' => 0, 'reason' => 'insufficient_baseline', 'n' => $n];
+    }
+
+    $mlPctPerKm = ($predictedRateLPerKm / max(0.5, $tankLiters)) * 100.0;
+    $deviationPct = (($mlPctPerKm - $baselinePctPerKm) / $baselinePctPerKm) * 100.0;
+    $absDev = abs($deviationPct);
+
+    if ($absDev < $DEV) {
+        return [
+            'success'       => true,
+            'created'       => 0,
+            'reason'        => 'within_threshold',
+            'deviation_pct' => round($deviationPct, 1),
+        ];
+    }
+
+    $type  = $deviationPct > 0 ? 'CONSUMPTION_HIGH' : 'CONSUMPTION_LOW';
+    $dirW  = $deviationPct > 0 ? 'higher' : 'lower';
+    $title = $deviationPct > 0 ? 'Fuel consumption increased' : 'Fuel consumption decreased';
+    $msg   = sprintf(
+        'Latest ML prediction is %.1f%% %s than your recent average. Predicted: %.4f L/km (~%.2f%%/km). Recent average: %.2f%%/km over %d segments.',
+        $absDev, $dirW, $predictedRateLPerKm, $mlPctPerKm, $baselinePctPerKm, $n
+    );
+
+    $anomalyKey = 'ml_' . $predictionId;
+    $contextJson = json_encode([
+        'ml_prediction_id'        => $predictionId,
+        'predicted_rate_l_per_km' => round($predictedRateLPerKm, 5),
+        'ml_pct_per_km'           => round($mlPctPerKm, 3),
+        'baseline_pct_per_km'     => round($baselinePctPerKm, 3),
+        'deviation_pct'           => round($deviationPct, 1),
+        'baseline_segments'       => $n,
+    ], JSON_UNESCAPED_UNICODE);
+
+    try {
+        $ins = $pdo->prepare("
+            INSERT INTO notifications
+                (user_id, device_id, type, title, body, message, context_json, anomaly_key, is_read)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ");
+        $ins->execute([$userId, $deviceId, $type, $title, $msg, $msg, $contextJson, $anomalyKey]);
+        $created = $ins->rowCount();
+    } catch (PDOException $e) {
+        $created = 0; // duplicate anomaly_key
+    }
+
+    return [
+        'success'             => true,
+        'created'             => $created,
+        'type'                => $type,
+        'deviation_pct'       => round($deviationPct, 1),
+        'baseline_pct_per_km' => round($baselinePctPerKm, 3),
+        'ml_pct_per_km'       => round($mlPctPerKm, 3),
+    ];
+}
+
+/**
+ * Runs Random Forest prediction on Render, saves ml_predictions row, and checks prediction anomaly.
+ */
+function ml_generate_and_save_prediction(PDO $pdo, int $userId, array $device, ?float $fuelPctOverride = null, int $timeoutSec = 45): array
+{
+    if (!ml_api_is_configured()) {
+        return ['success' => false, 'status' => 503, 'message' => 'ML_API_URL is not configured yet in config.php.'];
+    }
+    ensure_ifuelmo_schema_integrity($pdo);
+
+    $deviceId = (int)$device['id'];
+    $tankLiters = user_tank_liters($pdo, $userId);
+    $fuelPct = $fuelPctOverride;
+
+    if ($fuelPct === null && !empty($device['data_channel_id']) && !empty($device['data_read_key'])) {
+        $ts = thingspeak_fetch_last((string)$device['data_channel_id'], (string)$device['data_read_key'], 5, true);
+        if (is_array($ts) && isset($ts['field1']) && is_numeric($ts['field1'])) {
+            $fuelPct = max(0.0, min(100.0, (float)$ts['field1']));
+        }
+    }
+
+    if ($fuelPct === null) {
+        $segFuel = $pdo->prepare("SELECT fuel_percentage FROM trip_segments WHERE device_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
+        $segFuel->execute([$deviceId]);
+        $val = $segFuel->fetchColumn();
+        $fuelPct = $val !== false ? max(0.0, min(100.0, (float)$val)) : 50.0;
+    }
+
+    $currentLiters = ($fuelPct / 100.0) * $tankLiters;
+    $trainingRows = ml_build_training_rows($pdo, $userId, $deviceId, $tankLiters);
+
+    $realCountStmt = $pdo->prepare("
+        SELECT COUNT(*) FROM trip_segments
+        WHERE user_id = ? AND device_id = ?
+          AND distance_km >= 0.05 AND consumption_pct_per_km IS NOT NULL
+    ");
+    $realCountStmt->execute([$userId, $deviceId]);
+    $realTripSamples = (int)$realCountStmt->fetchColumn();
+    $hasSensorRows = $realTripSamples > 0;
+
+    $avgSpeed = ml_user_avg_riding_speed_kmh($pdo, $userId, $deviceId);
+    $latestRow = !empty($trainingRows) ? end($trainingRows) : null;
+    $payload = [
+        'current_fuel_liters' => round($currentLiters, 3),
+        'tank_liters'         => $tankLiters,
+        'current_fuel_pct'    => round($fuelPct, 2),
+        'recent_distance_km'  => $latestRow ? $latestRow['distance_km'] : 5.0,
+        'recent_speed_kmh'    => $latestRow ? $latestRow['average_speed_kmh'] : $avgSpeed,
+        'recent_stop_count'   => $latestRow ? $latestRow['stop_count'] : 1,
+        'training_rows'       => $trainingRows,
+    ];
+
+    $err = null;
+    $mlRes = ml_api_post('/predict/consumption', $payload, $timeoutSec, $err);
+    if (!$mlRes || empty($mlRes['success'])) {
+        return ['success' => false, 'status' => 502, 'message' => $err ?: 'Failed to reach Render ML API.'];
+    }
+
+    $rate = (float)$mlRes['predicted_consumption_rate'];
+    $estRange = (float)$mlRes['estimated_range_km'];
+    $modelName = (string)($mlRes['model_name'] ?? 'Random Forest Regression');
+    $source = $hasSensorRows ? 'SENSOR' : 'SIMULATED';
+
+    $ins = $pdo->prepare("
+        INSERT INTO ml_predictions (
+            user_id, device_id,
+            predicted_consumption_rate,
+            current_fuel_liters,
+            estimated_range_km,
+            model_name, data_source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ");
+    $ins->execute([
+        $userId, $deviceId, $rate, round($currentLiters, 3), $estRange, $modelName, $source
+    ]);
+
+    $predId = (int)$pdo->lastInsertId();
+    if ($predId > 0) {
+        try {
+            ml_check_prediction_anomaly($pdo, $userId, $deviceId, $predId, $rate, $tankLiters);
+        } catch (Throwable $anErr) {
+            error_log('Auto ml_check_prediction_anomaly: ' . $anErr->getMessage());
+        }
+    }
+
+    $lowConfidence = ($realTripSamples < 10) || ($source !== 'SENSOR');
+    $confidenceNote = $lowConfidence
+        ? "Insufficient real travel data ({$realTripSamples}/10 consumption readings). Prediction may be off until more rides with IoT ON are recorded."
+        : null;
+
+    $estRideTimeMin = ($avgSpeed > 0 && $estRange > 0) ? (int)round(($estRange / $avgSpeed) * 60) : 0;
+
+    return [
+        'success'                    => true,
+        'status'                     => 200,
+        'id'                         => $predId,
+        'mode'                       => $mlRes['mode'] ?? 'random_forest',
+        'model_name'                 => $modelName,
+        'training_samples'           => (int)($mlRes['training_samples'] ?? count($trainingRows)),
+        'real_trip_samples'          => $realTripSamples,
+        'low_confidence'             => $lowConfidence,
+        'confidence_note'            => $confidenceNote,
+        'predicted_consumption_rate' => $rate,
+        'current_fuel_liters'        => round($currentLiters, 3),
+        'estimated_range_km'         => $estRange,
+        'avg_speed_kmh'              => $avgSpeed,
+        'estimated_ride_time_min'    => $estRideTimeMin,
+        'data_source'                => $source,
+    ];
 }
 
 /**
@@ -268,4 +507,66 @@ function ml_run_and_save_price_forecast(PDO $pdo, ?int $updatedByUserId = null):
         'data_source' => $mlRes['data_source'] ?? 'internet',
         'forecasts'   => $mlRes['forecasts'],
     ];
+}
+
+/**
+ * Fetch current online Philippines fuel benchmark prices (PHP/L) via Render ML service,
+ * passing local Cebu DB averages as baseline context for Brent/FX fallback.
+ */
+function ml_fetch_ph_market_prices(PDO $pdo): array
+{
+    $localAverages = [];
+    try {
+        $rows = $pdo->query(
+            "SELECT ft.key_name, ROUND(AVG(fp.price), 2) AS avg_price
+               FROM fuel_prices fp
+               JOIN fuel_types ft ON ft.id = fp.fuel_type_id
+              WHERE fp.price > 0
+              GROUP BY ft.key_name"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as $row) {
+            if (!empty($row['key_name']) && $row['avg_price'] !== null) {
+                $localAverages[strtolower((string)$row['key_name'])] = (float)$row['avg_price'];
+            }
+        }
+    } catch (Throwable $e) {
+        // Proceed without local averages
+    }
+
+    if (!ml_api_is_configured()) {
+        return [
+            'success'          => false,
+            'online_available' => false,
+            'source'           => 'ml_not_configured',
+            'fetched_at_utc'   => null,
+            'market_pct_change'=> null,
+            'prices'           => [],
+            'local_averages'   => $localAverages,
+            'error'            => 'ML API URL or key is not configured.',
+        ];
+    }
+
+    $mlErr = null;
+    $res = ml_api_post(
+        '/market/ph-prices',
+        ['local_averages' => $localAverages],
+        25,
+        $mlErr
+    );
+
+    if (!is_array($res) || empty($res['prices'])) {
+        return [
+            'success'          => false,
+            'online_available' => false,
+            'source'           => $res['source'] ?? 'unavailable',
+            'fetched_at_utc'   => $res['fetched_at_utc'] ?? null,
+            'market_pct_change'=> $res['market_pct_change'] ?? null,
+            'prices'           => [],
+            'local_averages'   => $localAverages,
+            'error'            => $mlErr ?: 'Could not retrieve online Philippines fuel benchmark prices.',
+        ];
+    }
+
+    $res['local_averages'] = $localAverages;
+    return $res;
 }

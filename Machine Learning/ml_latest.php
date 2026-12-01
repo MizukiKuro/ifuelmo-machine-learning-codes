@@ -6,7 +6,7 @@
 // ============================================================
 session_start();
 header('Content-Type: application/json');
-require_once __DIR__ . '/../BackEnd/config/database.php';
+require_once __DIR__ . '/../BackEnd/includes/ml_client.php';
 
 if (!isset($_SESSION['user_id'])) {
     http_response_code(401);
@@ -35,7 +35,7 @@ try {
                estimated_range_km, model_name, data_source, created_at
         FROM ml_predictions
         WHERE user_id = ? AND device_id = ?
-        ORDER BY id DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT 1
     ");
     $stmt->execute([$userId, (int)$device['id']]);
@@ -45,6 +45,8 @@ try {
         echo json_encode(['available' => false, 'reason' => 'no_prediction']);
         exit;
     }
+
+    $avgSpeedKmh = ml_user_avg_riding_speed_kmh($pdo, $userId, (int)$device['id']);
 
     $segStmt = $pdo->prepare("
         SELECT COUNT(*) FROM trip_segments
@@ -70,6 +72,7 @@ try {
         'predicted_consumption_rate' => (float)$row['predicted_consumption_rate'],
         'current_fuel_liters'        => (float)$row['current_fuel_liters'],
         'estimated_range_km'         => (float)$row['estimated_range_km'],
+        'avg_speed_kmh'              => $avgSpeedKmh,
         'model_name'                 => $modelName,
         'data_source'                => $row['data_source'],
         'real_trip_samples'          => $realSamples,

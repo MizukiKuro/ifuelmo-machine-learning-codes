@@ -92,6 +92,10 @@ class PriceForecastRequest(BaseModel):
     local_history_prices: List[float] = Field(default_factory=list)
 
 
+class MarketPricesRequest(BaseModel):
+    local_averages: dict = Field(default_factory=dict)
+
+
 # ------------------------------------------------------------
 # Root & Health check
 # ------------------------------------------------------------
@@ -404,4 +408,116 @@ def predict_price_trend(req: PriceForecastRequest) -> dict:
         "market_pct_change": round(pct_change * 100.0, 3),
         "effective_date": effective_date,
         "forecasts": forecasts,
+    }
+
+
+def fetch_globalpetrolprices_php(slug: str) -> Optional[float]:
+    """Fetch Philippines retail price in PHP/L from GlobalPetrolPrices public pages."""
+    import html as html_mod
+    import re
+
+    url = f"https://www.globalpetrolprices.com/Philippines/{slug}/"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200 or not resp.text:
+            return None
+        text = html_mod.unescape(resp.text)
+        patterns = [
+            r"is\s+(\d{2,3}\.\d{2})\s+(?:Philippine Peso|PHP)\b",
+            r"(\d{2,3}\.\d{2})\s+(?:Philippine Peso|PHP)\s+per\s+liter",
+            r"Philippines[^\d]{0,120}?(\d{2,3}\.\d{2})",
+        ]
+        for pat in patterns:
+            m = re.search(pat, text, flags=re.IGNORECASE | re.DOTALL)
+            if m:
+                val = float(m.group(1))
+                if 30.0 <= val <= 150.0:
+                    return round(val, 2)
+    except Exception:
+        return None
+    return None
+
+
+@app.post("/market/ph-prices", dependencies=[Depends(verify_api_key)])
+def fetch_ph_market_prices(req: MarketPricesRequest) -> dict:
+    """
+    Fetch online Philippines benchmark fuel prices (PHP/liter).
+    Primary: GlobalPetrolPrices.com Philippines (Octane-95 gasoline, diesel, kerosene).
+    Fallback: Yahoo Finance Brent Crude (BZ=F) & USD/PHP (PHP=X) weekly % delta applied to local Cebu averages.
+    """
+    from datetime import datetime, timezone
+
+    fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    gpp_gas95 = fetch_globalpetrolprices_php("gasoline_prices")
+    gpp_diesel = fetch_globalpetrolprices_php("diesel_prices")
+    gpp_kero = fetch_globalpetrolprices_php("kerosene_prices")
+
+    if gpp_gas95 is not None or gpp_diesel is not None or gpp_kero is not None:
+        prices = {}
+        if gpp_gas95 is not None:
+            prices["premium"] = round(gpp_gas95, 2)
+            prices["regular"] = round(max(30.0, gpp_gas95 - 1.50), 2)
+        if gpp_diesel is not None:
+            prices["diesel"] = round(gpp_diesel, 2)
+        if gpp_kero is not None:
+            prices["kerosene"] = round(gpp_kero, 2)
+        return {
+            "success": True,
+            "online_available": True,
+            "source": "globalpetrolprices.com/Philippines (Octane-95 derived Regular -1.50)",
+            "fetched_at_utc": fetched_at,
+            "market_pct_change": None,
+            "prices": prices,
+        }
+
+    # Transparent fallback: Yahoo Finance BZ=F * PHP=X weekly delta over local Cebu DB averages
+    local_avgs = req.local_averages or {}
+    brent = fetch_yahoo_weekly_close("BZ=F")
+    usdx = fetch_yahoo_weekly_close("PHP=X")
+    pct_change = None
+    if brent is not None and usdx is not None and len(brent) >= 4 and len(usdx) >= 4:
+        common = brent.index.intersection(usdx.index)
+        if len(common) >= 4:
+            brent_php = brent.loc[common] * usdx.loc[common]
+            pct_change = fit_arima_pct_change(brent_php)
+        elif len(brent) >= 4:
+            pct_change = fit_arima_pct_change(brent)
+    elif brent is not None and len(brent) >= 4:
+        pct_change = fit_arima_pct_change(brent)
+
+    if pct_change is not None and local_avgs:
+        prices = {}
+        for key in ("regular", "premium", "diesel", "kerosene"):
+            raw = local_avgs.get(key)
+            if raw is not None:
+                try:
+                    base = float(raw)
+                    if base > 0:
+                        prices[key] = round(base * (1.0 + pct_change), 2)
+                except (TypeError, ValueError):
+                    pass
+        if prices:
+            return {
+                "success": True,
+                "online_available": True,
+                "source": "yahoo_finance_brent_php_delta",
+                "fetched_at_utc": fetched_at,
+                "market_pct_change": round(pct_change * 100.0, 3),
+                "prices": prices,
+            }
+
+    return {
+        "success": False,
+        "online_available": False,
+        "source": "unavailable",
+        "fetched_at_utc": fetched_at,
+        "market_pct_change": None,
+        "prices": {},
     }

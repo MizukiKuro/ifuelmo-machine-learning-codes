@@ -43,7 +43,7 @@ try {
             FROM trip_segments
             WHERE device_id = ?
               AND distance_km IS NOT NULL
-            ORDER BY id DESC
+            ORDER BY created_at DESC, id DESC
             LIMIT 20
         ) t
     ");
@@ -51,14 +51,24 @@ try {
     $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
 
     $lastStmt = $pdo->prepare("
-        SELECT fuel_percentage, created_at
+        SELECT id, fuel_percentage, distance_km, gps_lat, gps_lng, created_at
         FROM trip_segments
         WHERE device_id = ?
-        ORDER BY id DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT 1
     ");
     $lastStmt->execute([$devicePk]);
     $last = $lastStmt->fetch(PDO::FETCH_ASSOC);
+
+    $cntStmt = $pdo->prepare("
+        SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN distance_km >= 0.010 THEN 1 ELSE 0 END) AS valid_rows
+        FROM trip_segments
+        WHERE device_id = ?
+    ");
+    $cntStmt->execute([$devicePk]);
+    $cnt = $cntStmt->fetch(PDO::FETCH_ASSOC) ?: ['total_rows' => 0, 'valid_rows' => 0];
 
     $avgPctPerKm = (float)$summary['avg_pct_per_km'];
     $currentFuel = $last ? (float)$last['fuel_percentage'] : null;
@@ -71,16 +81,22 @@ try {
                  ? ($currentFuel * $kmPer1Pct) : null;
 
     echo json_encode([
-        'device_pk'          => $devicePk,
-        'device_id'          => $device['device_id'],
-        'tank_liters'        => $tankLiters,
-        'segments'           => $segments,
-        'total_tracked_km'   => round($totalKm, 3),
-        'avg_pct_per_km'     => $avgPctPerKm > 0 ? round($avgPctPerKm, 4) : null,
-        'km_per_1_percent'   => $kmPer1Pct !== null ? round($kmPer1Pct, 3) : null,
-        'current_fuel_pct'   => $currentFuel !== null ? round($currentFuel, 2) : null,
-        'estimated_range_km' => $rangeKm !== null ? round($rangeKm, 1) : null,
-        'last_segment_at'    => $last['created_at'] ?? null,
+        'device_pk'           => $devicePk,
+        'device_id'           => $device['device_id'],
+        'tank_liters'         => $tankLiters,
+        'total_db_rows'       => (int)($cnt['total_rows'] ?? 0),
+        'valid_distance_rows' => (int)($cnt['valid_rows'] ?? 0),
+        'segments'            => $segments,
+        'total_tracked_km'    => round($totalKm, 3),
+        'avg_pct_per_km'      => $avgPctPerKm > 0 ? round($avgPctPerKm, 4) : null,
+        'km_per_1_percent'    => $kmPer1Pct !== null ? round($kmPer1Pct, 3) : null,
+        'current_fuel_pct'    => $currentFuel !== null ? round($currentFuel, 2) : null,
+        'estimated_range_km'  => $rangeKm !== null ? round($rangeKm, 1) : null,
+        'last_segment_id'     => $last ? (int)$last['id'] : null,
+        'last_distance_km'    => ($last && $last['distance_km'] !== null) ? round((float)$last['distance_km'], 4) : null,
+        'last_lat'            => ($last && $last['gps_lat'] !== null) ? (float)$last['gps_lat'] : null,
+        'last_lng'            => ($last && $last['gps_lng'] !== null) ? (float)$last['gps_lng'] : null,
+        'last_segment_at'     => $last['created_at'] ?? null,
     ]);
 
 } catch (Throwable $e) {

@@ -45,6 +45,10 @@
             if (targetId === 'mapPage' && typeof window.initMapOnDemand === 'function') {
                 setTimeout(window.initMapOnDemand, 300);
             }
+            if (targetId === 'ifuelmoNavPage' && typeof window.initIFuelMoNavOnDemand === 'function') {
+                setTimeout(window.initIFuelMoNavOnDemand, 150);
+            }
+            window.dispatchEvent(new CustomEvent('ifuelmo:pagechange', { detail: { targetId } }));
         });
     });
 

@@ -17,10 +17,9 @@
     if (!modal) return;
 
     async function loadStations() {
-        if (stationsCache) return stationsCache;
         try {
             // Fetch live data from DB to get accurate prices
-            const res = await fetch('api/stations.php');
+            const res = await fetch('api/stations.php?_t=' + Date.now(), { cache: 'no-store' });
             const data = await res.json();
             stationsCache = data.stations || [];
             return stationsCache;
@@ -37,8 +36,8 @@
         msg.textContent = '';
         modal.classList.remove('hidden');
 
-        // 2. Fetch stations
-        if (!stationsCache) await loadStations();
+        // 2. Always fetch fresh station prices
+        await loadStations();
 
         // 3. Find the station
         const station = stationsCache.find(s => s.id == stationId);

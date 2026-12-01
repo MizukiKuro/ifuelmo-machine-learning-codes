@@ -215,8 +215,14 @@ window.Admin = (function () {
         const tbody = document.getElementById('stationsTable');
         if (tbody) tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Loading…</td></tr>';
         try {
-            const qs = new URLSearchParams({ q: document.getElementById('stationSearchAdmin')?.value || '', status: document.getElementById('stationStatusFilter')?.value || 'all', page: currentStationPage, limit: 20 });
-            const data = await api('api/admin/stations.php?' + qs.toString());
+            const qs = new URLSearchParams({
+                q: document.getElementById('stationSearchAdmin')?.value || '',
+                status: document.getElementById('stationStatusFilter')?.value || 'all',
+                page: currentStationPage,
+                limit: 100,
+                _t: String(Date.now())
+            });
+            const data = await api('api/admin/stations.php?' + qs.toString(), { cache: 'no-store' });
             adminStationsCache = data.rows || [];
             renderStationsTable(adminStationsCache);
             renderPager('stationsPager', data.page || 1, data.pages || 1, 'Admin.loadStations');
@@ -267,7 +273,7 @@ window.Admin = (function () {
         let stationData = data;
         if (data && data.id) {
             try {
-                const res = await fetch(`api/admin/stations.php?id=${data.id}`);
+                const res = await fetch(`api/admin/stations.php?id=${data.id}&_t=${Date.now()}`, { cache: 'no-store' });
                 const dbData = await res.json();
                 if (dbData.success && dbData.station) {
                     stationData = dbData.station;
@@ -300,14 +306,33 @@ window.Admin = (function () {
 
     function closeStationModal() { document.getElementById('stationModal')?.classList.add('hidden'); }
 
+    async function ensureFuelTypes() {
+        if (priceFuelTypes.length) return priceFuelTypes;
+        try {
+            const res = await fetch('api/admin/fuel_types.php?_t=' + Date.now(), { cache: 'no-store' });
+            const data = await res.json();
+            if (data && data.success && Array.isArray(data.fuel_types)) {
+                priceFuelTypes = data.fuel_types;
+            }
+        } catch (e) { /* fallback below */ }
+        return priceFuelTypes;
+    }
+
     async function submitStationForm(e) {
         e.preventDefault();
         const id = document.getElementById('stationId').value;
+        await ensureFuelTypes();
+        const keyToId = {};
+        priceFuelTypes.forEach(ft => {
+            if (ft.key_name) keyToId[String(ft.key_name).toLowerCase()] = Number(ft.id);
+        });
         const prices = {};
-        const mapping = { 1: 'price_regular', 2: 'price_premium', 3: 'price_diesel', 4: 'price_kerosene' };
-        for (const [fuelId, inputId] of Object.entries(mapping)) {
+        const inputs = { regular: 'price_regular', premium: 'price_premium', diesel: 'price_diesel', kerosene: 'price_kerosene' };
+        const fallbackIds = { regular: 1, premium: 2, diesel: 3, kerosene: 4 };
+        for (const [key, inputId] of Object.entries(inputs)) {
             const val = parseFloat(document.getElementById(inputId).value);
-            if (!isNaN(val) && val > 0) prices[fuelId] = val;
+            const fuelId = keyToId[key] || fallbackIds[key];
+            if (!isNaN(val) && val > 0 && fuelId) prices[fuelId] = val;
         }
         const payload = {
             name: document.getElementById('stationName').value.trim(),
@@ -330,21 +355,31 @@ window.Admin = (function () {
             }
             closeStationModal();
             loadStations(currentStationPage);
+            loadPriceDropdown();
         } catch (err) { toast(err.message, 'error'); }
     }
 
     async function deleteStation(id, name) {
         if (!confirm(`Archive station "${name}"?`)) return;
-        try { await api('api/admin/stations.php?id=' + id, { method: 'DELETE' }); toast('Station archived', 'success'); loadStations(currentStationPage); } catch (err) { toast(err.message, 'error'); }
+        try {
+            await api('api/admin/stations.php?id=' + id, { method: 'DELETE' });
+            toast('Station archived', 'success');
+            loadStations(currentStationPage);
+            loadPriceDropdown();
+        } catch (err) { toast(err.message, 'error'); }
     }
 
     // ===== PRICES & REQUESTS =====
-    async function loadPriceDropdown() {
+    let pendingPriceStationId = null;
+
+    async function loadPriceDropdown(preselectId) {
+        if (preselectId) pendingPriceStationId = String(preselectId);
         const sel = document.getElementById('priceStationSelect');
         if (!sel) return;
+        const currentVal = pendingPriceStationId || sel.value;
         sel.innerHTML = '<option value="">Loading stations...</option>';
         try {
-            const res = await fetch('api/admin/stations.php?status=active&limit=500');
+            const res = await fetch('api/admin/stations.php?status=active&limit=500&_t=' + Date.now(), { cache: 'no-store' });
             if (!res.ok) throw new Error("HTTP Error " + res.status);
             const data = await res.json();
             if (!data.success) throw new Error(data.message || "API Error");
@@ -355,10 +390,28 @@ window.Admin = (function () {
                 html += `<option value="${s.id}">${escapeHtml(s.name)}${escapeHtml(brandText)} — ${escapeHtml(shortAddress)}</option>`;
             });
             sel.innerHTML = html;
+            if (currentVal) {
+                sel.value = String(currentVal);
+                pendingPriceStationId = null;
+                if (sel.value === String(currentVal)) loadPriceEditor(currentVal);
+            }
         } catch (e) {
             console.error(e);
             sel.innerHTML = `<option value="">Error: ${escapeHtml(e.message)}</option>`;
         }
+    }
+
+    function formatPriceSourceBadge(p) {
+        if (p.price == null) {
+            return '<span style="display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:0.72rem;background:rgba(148,163,184,0.18);color:#64748b;">Not set</span>';
+        }
+        if (Number(p.is_manual_override) === 0 || p.price_source === 'online_sync') {
+            return '<span style="display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:0.72rem;background:rgba(14,165,233,0.14);color:#0284c7;font-weight:600;">Online Sync</span>';
+        }
+        if (p.price_source === 'request_approved') {
+            return '<span style="display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:0.72rem;background:rgba(16,185,129,0.14);color:#059669;font-weight:600;">Rider Approved (Locked)</span>';
+        }
+        return '<span style="display:inline-block;margin-left:6px;padding:2px 7px;border-radius:999px;font-size:0.72rem;background:rgba(245,158,11,0.16);color:#d97706;font-weight:600;">Manual Override (Locked)</span>';
     }
 
     async function loadPriceEditor(stationId) {
@@ -366,23 +419,134 @@ window.Admin = (function () {
         if (!stationId) { container.innerHTML = '<p class="empty-state">Choose a station above.</p>'; return; }
         container.innerHTML = '<p class="empty-state">Loading…</p>';
         try {
-            const data = await api('api/admin/prices.php?station_id=' + stationId);
-            container.innerHTML = (data.prices || []).map(p => `<div class="price-row" data-fuel="${p.fuel_type_id}"><div><label>${escapeHtml(p.display_name)}</label><div class="price-current">Current: <strong>${fmtPrice(p.price)}</strong></div></div><input type="number" step="0.01" class="input-inline price-input" data-fuel="${p.fuel_type_id}" value="${p.price != null ? Number(p.price).toFixed(2) : ''}"><button class="btn-icon edit" onclick="Admin.savePrice(${stationId}, ${p.fuel_type_id})"><i class="fa-solid fa-check"></i></button></div>`).join('');
+            const data = await api('api/admin/prices.php?station_id=' + encodeURIComponent(stationId) + '&_t=' + Date.now(), { cache: 'no-store' });
+            container.innerHTML = (data.prices || []).map(p => {
+                const isLocked = p.price != null && Number(p.is_manual_override) !== 0 && p.price_source !== 'online_sync';
+                const unlockBtn = isLocked
+                    ? `<button type="button" class="btn-outline" style="padding:6px 10px;font-size:0.78rem;white-space:nowrap;" title="Allow Online Sync to update this fuel row" onclick="Admin.unlockPriceOverride(${stationId}, ${p.fuel_type_id})"><i class="fa-solid fa-lock-open"></i> Allow Sync</button>`
+                    : '';
+                return `<div class="price-row" data-fuel="${p.fuel_type_id}"><div><label>${escapeHtml(p.display_name)}${formatPriceSourceBadge(p)}</label><div class="price-current">Current: <strong>${fmtPrice(p.price)}</strong></div></div><div style="display:flex;align-items:center;gap:8px;"><input type="number" step="0.01" class="input-inline price-input" data-fuel="${p.fuel_type_id}" value="${p.price != null ? Number(p.price).toFixed(2) : ''}"><button class="btn-icon edit" title="Save manual override" onclick="Admin.savePrice(${stationId}, ${p.fuel_type_id})"><i class="fa-solid fa-check"></i></button>${unlockBtn}</div></div>`;
+            }).join('');
         } catch (e) { container.innerHTML = `<p class="empty-state" style="color:#ef4444;">${escapeHtml(e.message)}</p>`; }
     }
 
     async function savePrice(stationId, fuelTypeId) {
         const input = document.querySelector(`.price-input[data-fuel="${fuelTypeId}"]`); if (!input) return;
         const val = parseFloat(input.value); if (!isFinite(val) || val <= 0) { toast('Enter valid price', 'error'); return; }
-        try { await api('api/admin/prices.php', { method: 'POST', body: { station_id: stationId, fuel_type_id: fuelTypeId, price: val } }); toast('Price updated', 'success'); loadPriceEditor(stationId); } catch (e) { toast(e.message, 'error'); }
+        try {
+            await api('api/admin/prices.php', { method: 'POST', body: { station_id: stationId, fuel_type_id: fuelTypeId, price: val } });
+            toast('Manual override saved', 'success');
+            loadPriceEditor(stationId);
+            loadStations(currentStationPage);
+            fetchOnlinePricesPreview(true);
+        } catch (e) { toast(e.message, 'error'); }
+    }
+
+    async function unlockPriceOverride(stationId, fuelTypeId) {
+        try {
+            await api('api/admin/prices.php', { method: 'POST', body: { station_id: stationId, fuel_type_id: fuelTypeId, unlock_override: 1 } });
+            toast('Row unlocked for online price sync', 'success');
+            loadPriceEditor(stationId);
+            fetchOnlinePricesPreview(true);
+        } catch (e) { toast(e.message, 'error'); }
+    }
+
+    let lastOnlineSourceLabel = 'online_benchmark';
+
+    async function fetchOnlinePricesPreview(silent = false) {
+        const metaEl = document.getElementById('onlineSyncMeta');
+        const inputsEl = document.getElementById('onlineSyncInputs');
+        const btn = document.getElementById('btnFetchOnlinePrices');
+        if (!metaEl || !inputsEl) return;
+
+        if (!silent) {
+            if (btn) btn.disabled = true;
+            metaEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Checking Philippines online fuel benchmark prices &amp; Cebu DB averages...';
+        }
+        try {
+            const data = await api('api/admin/sync_online_prices.php?action=preview&_t=' + Date.now(), { cache: 'no-store' });
+            lastOnlineSourceLabel = data.source || 'unavailable';
+            const st = data.stats || {};
+            const sourceBadge = data.online_available
+                ? `<span style="color:#059669;font-weight:700;"><i class="fa-solid fa-circle-check"></i> Online source: ${escapeHtml(data.source || 'online')}</span>`
+                : `<span style="color:#d97706;font-weight:700;"><i class="fa-solid fa-triangle-exclamation"></i> Online source unavailable (${escapeHtml(data.error || data.source || 'offline')}) — showing Cebu DB averages for manual bulk sync</span>`;
+
+            metaEl.innerHTML = `
+                <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+                    <div>${sourceBadge}</div>
+                    <div>${data.fetched_at_utc ? `Checked: <strong>${escapeHtml(data.fetched_at_utc)}</strong>` : ''}</div>
+                </div>
+                <div>
+                    Active Stations: <strong>${st.active_stations ?? 0}</strong> |
+                    Manual Overrides (Protected): <strong>${st.manual_overrides ?? 0}</strong> |
+                    Online Synced: <strong>${st.online_synced_rows ?? 0}</strong> |
+                    Missing Fuel Rows: <strong>${st.missing_pairs ?? 0}</strong>
+                </div>`;
+
+            inputsEl.innerHTML = (data.fuel_types || []).map(ft => {
+                const suggested = ft.suggested_price != null ? Number(ft.suggested_price).toFixed(2) : '';
+                const onlineTxt = ft.online_price != null ? `₱${Number(ft.online_price).toFixed(2)}` : '—';
+                const localTxt = ft.local_average != null ? `₱${Number(ft.local_average).toFixed(2)}` : '—';
+                return `
+                    <div style="padding:10px 12px;border:1px solid var(--border-color,rgba(148,163,184,0.25));border-radius:10px;">
+                        <label style="display:block;font-weight:600;margin-bottom:6px;">${escapeHtml(ft.display_name)}</label>
+                        <input type="number" step="0.01" min="10" max="500"
+                               class="input-inline online-sync-input"
+                               data-fuel-id="${ft.id}"
+                               value="${suggested}"
+                               placeholder="Enter PHP/L"
+                               style="width:100%;margin-bottom:6px;">
+                        <div style="font-size:0.76rem;color:var(--text-muted,#64748b);">
+                            Online: <strong>${onlineTxt}</strong> · Cebu Avg: <strong>${localTxt}</strong>
+                        </div>
+                    </div>`;
+            }).join('');
+        } catch (e) {
+            metaEl.innerHTML = `<span style="color:#ef4444;">Failed to load preview: ${escapeHtml(e.message)}</span>`;
+            if (!silent) toast(e.message, 'error');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async function applyOnlinePricesSync() {
+        const mode = document.getElementById('onlineSyncMode')?.value || 'update_unlocked';
+        const btn = document.getElementById('btnApplyOnlineSync');
+        const prices = {};
+        document.querySelectorAll('.online-sync-input[data-fuel-id]').forEach(inp => {
+            const val = parseFloat(inp.value);
+            if (isFinite(val) && val >= 10 && val <= 500) {
+                prices[inp.dataset.fuelId] = Number(val.toFixed(2));
+            }
+        });
+        if (Object.keys(prices).length === 0) {
+            toast('Enter at least one valid benchmark price (₱10–₱500)', 'error');
+            return;
+        }
+        if (mode === 'overwrite_all' && !confirm('Overwrite ALL active station prices and clear all manual override locks?')) {
+            return;
+        }
+        if (btn) btn.disabled = true;
+        try {
+            const res = await api('api/admin/sync_online_prices.php', {
+                method: 'POST',
+                body: { mode, prices, source_note: lastOnlineSourceLabel }
+            });
+            toast(res.message || 'Online price sync applied', 'success');
+            fetchOnlinePricesPreview(true);
+            const sel = document.getElementById('priceStationSelect');
+            if (sel && sel.value) loadPriceEditor(sel.value);
+            loadStations(currentStationPage);
+        } catch (e) {
+            toast(e.message, 'error');
+        } finally {
+            if (btn) btn.disabled = false;
+        }
     }
 
     function jumpToPrices(stationId) {
+        pendingPriceStationId = String(stationId);
         document.querySelector('.menu-item[data-target="pagePrices"]')?.click();
-        setTimeout(() => {
-            const sel = document.getElementById('priceStationSelect');
-            if (sel) { sel.value = stationId; loadPriceEditor(stationId); }
-        }, 250);
     }
 
     async function loadRequests(page) {
@@ -392,8 +556,13 @@ window.Admin = (function () {
         list.innerHTML = '<p class="empty-state">Loading…</p>';
         try {
             if (!currentRequestTab) currentRequestTab = 'pending';
-            const qs = new URLSearchParams({ status: currentRequestTab, page: currentRequestPage, limit: 20 });
-            const res = await fetch('api/admin/price_requests.php?' + qs.toString());
+            const qs = new URLSearchParams({
+                status: currentRequestTab,
+                page: currentRequestPage,
+                limit: 20,
+                _t: String(Date.now())
+            });
+            const res = await fetch('api/admin/price_requests.php?' + qs.toString(), { cache: 'no-store' });
             if (!res.ok) throw new Error(`API Error ${res.status}`);
             const data = await res.json();
             if (data.success === false) throw new Error(data.message);
@@ -434,7 +603,14 @@ window.Admin = (function () {
 
     async function approveRequest(id) {
         if (!confirm('Approve?')) return;
-        try { await api('api/admin/price_requests.php?action=approve', { method: 'POST', body: { id } }); toast('Approved', 'success'); loadRequests(currentRequestPage); loadDashboard(); } catch (e) { toast(e.message, 'error'); }
+        try {
+            await api('api/admin/price_requests.php?action=approve', { method: 'POST', body: { id } });
+            toast('Approved & price updated', 'success');
+            loadRequests(currentRequestPage);
+            loadDashboard();
+            loadStations(currentStationPage);
+            loadPriceDropdown();
+        } catch (e) { toast(e.message, 'error'); }
     }
     function openDecline(id) { document.getElementById('declineId').value = id; document.getElementById('declineModal')?.classList.remove('hidden'); }
     function closeDecline() { document.getElementById('declineModal')?.classList.add('hidden'); }
@@ -731,7 +907,7 @@ window.Admin = (function () {
     return {
         loadDashboard, initMap, loadStations, openStationModal, closeStationModal, deleteStation, jumpToPrices,
         scanMapCenter, locateMe,
-        loadPriceDropdown, loadPriceEditor, savePrice, loadRequests, approveRequest, openDecline, closeDecline,
+        loadPriceDropdown, loadPriceEditor, savePrice, unlockPriceOverride, fetchOnlinePricesPreview, applyOnlinePricesSync, loadRequests, approveRequest, openDecline, closeDecline,
         loadDevices, openProvision: openDeviceProvision, openDeviceEdit, showTelemetry, forceUnpair, deleteDevice,
         downloadReport, loadSettings,
         close: closeModal, toast

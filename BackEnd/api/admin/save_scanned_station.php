@@ -5,6 +5,8 @@ $adminId = require_admin();
 require_once __DIR__ . '/../../includes/csrf.php';
 
 try {
+    ensure_ifuelmo_schema_integrity($pdo);
+
     // Check CSRF flexibly
     $sentToken = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? ($_POST['csrf_token'] ?? '');
     if (!empty($_SESSION['admin_csrf']) && !empty($sentToken)) {
@@ -28,18 +30,23 @@ try {
 
     $pdo->beginTransaction();
 
-    // 1. Check if station already exists (by name + lat/lng to prevent duplicates)
-    $chk = $pdo->prepare("SELECT id FROM stations WHERE name = ? AND lat = ? AND lng = ? LIMIT 1");
+    // 1. Check if station already exists (within ~10m & matching name) to prevent duplicates
+    $chk = $pdo->prepare("
+        SELECT id FROM stations
+        WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))
+          AND ABS(lat - ?) < 0.0001
+          AND ABS(lng - ?) < 0.0001
+          AND status != 'archived'
+        LIMIT 1
+    ");
     $chk->execute([$name, $lat, $lng]);
     $existingId = $chk->fetchColumn();
 
-    if ($existingId) {
+    if ($existingId && (int)$existingId > 0) {
         $stationId = (int)$existingId;
-        // Update existing
-        $pdo->prepare("UPDATE stations SET brand=?, address=? WHERE id=?")
+        $pdo->prepare("UPDATE stations SET brand=?, address=?, status='active' WHERE id=?")
             ->execute([$brand ?: null, $address ?: null, $stationId]);
     } else {
-        // Create new
         $pdo->prepare("
             INSERT INTO stations (name, brand, address, lat, lng, status, created_by)
             VALUES (?, ?, ?, ?, ?, 'active', ?)
@@ -47,22 +54,38 @@ try {
         $stationId = (int)$pdo->lastInsertId();
     }
 
-    // 2. Save Prices
+    if ($stationId <= 0) {
+        throw new RuntimeException('Failed to resolve valid station ID.');
+    }
+
+    // 2. Save Prices cleanly with accurate price history
+    $oldStmt = $pdo->prepare("SELECT price FROM fuel_prices WHERE station_id=? AND fuel_type_id=? LIMIT 1");
     $insPrice = $pdo->prepare("
-        INSERT INTO fuel_prices (station_id, fuel_type_id, price, updated_by)
-        VALUES (?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE price = VALUES(price), updated_by = VALUES(updated_by)
+        INSERT INTO fuel_prices (station_id, fuel_type_id, price, price_source, is_manual_override, updated_by)
+        VALUES (?, ?, ?, 'admin_manual', 1, ?)
+        ON DUPLICATE KEY UPDATE
+            price = VALUES(price),
+            price_source = 'admin_manual',
+            is_manual_override = 1,
+            updated_by = VALUES(updated_by)
     ");
-    
     $history = $pdo->prepare("
-        INSERT INTO fuel_price_history (station_id, fuel_type_id, new_price, changed_by, change_source)
-        VALUES (?, ?, ?, ?, 'admin_direct')
+        INSERT INTO fuel_price_history (station_id, fuel_type_id, old_price, new_price, changed_by, change_source)
+        VALUES (?, ?, ?, ?, ?, 'admin_direct')
     ");
 
     foreach ($prices as $fuelId => $priceVal) {
-        if (is_numeric($priceVal) && $priceVal > 0) {
-            $insPrice->execute([$stationId, (int)$fuelId, (float)$priceVal, $adminId]);
-            $history->execute([$stationId, (int)$fuelId, (float)$priceVal, $adminId]);
+        $fid = (int)$fuelId;
+        if ($fid > 0 && is_numeric($priceVal) && (float)$priceVal > 0) {
+            $newPrice = round((float)$priceVal, 2);
+            $oldStmt->execute([$stationId, $fid]);
+            $oldRaw = $oldStmt->fetchColumn();
+            $oldPrice = $oldRaw !== false ? (float)$oldRaw : null;
+
+            $insPrice->execute([$stationId, $fid, $newPrice, $adminId]);
+            if ($oldPrice === null || abs($oldPrice - $newPrice) > 0.001) {
+                $history->execute([$stationId, $fid, $oldPrice, $newPrice, $adminId]);
+            }
         }
     }
 

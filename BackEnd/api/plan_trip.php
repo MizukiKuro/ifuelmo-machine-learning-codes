@@ -1,10 +1,10 @@
 <?php
 // ============================================================
 // File: BackEnd/api/plan_trip.php
-// Smart, Fuel-Aware Route Recommendation
+// Smart, Fuel-Aware Route Recommendation (All Route Stations)
 // ============================================================
 session_start();
-require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/ml_client.php';
 
 header('Content-Type: application/json; charset=utf-8');
 
@@ -17,7 +17,8 @@ if (!isset($_SESSION['user_id'])) {
 $userId = (int)$_SESSION['user_id'];
 $input = json_decode(file_get_contents('php://input'), true);
 $routeCoords = $input['route'] ?? []; // Array of [lat, lng]
-$detourRadiusKm = 0.50; // 500m corridor along the route so roadside stations aren't missed
+$reqCorridor = isset($input['corridor_km']) && is_numeric($input['corridor_km']) ? (float)$input['corridor_km'] : 1.0;
+$detourRadiusKm = max(0.25, min(5.0, $reqCorridor)); // Default 1.0 km corridor along route
 
 if (empty($routeCoords) || count($routeCoords) < 2) {
     echo json_encode(['success' => false, 'message' => 'Invalid route data.']);
@@ -26,7 +27,7 @@ if (empty($routeCoords) || count($routeCoords) < 2) {
 
 try {
     // ============================================================
-    // 1. GET SMART FUEL DATA (Live Fuel + ML Rate)
+    // 1. GET SMART FUEL DATA (Live Fuel + ML Rate + Motorcycle Fuel)
     // ============================================================
     $devStmt = $pdo->prepare("SELECT id, data_channel_id, data_read_key FROM devices WHERE owner_id = ? AND status = 'registered' LIMIT 1");
     $devStmt->execute([$userId]);
@@ -45,7 +46,7 @@ try {
     }
 
     if ($currentFuelPct === null && $device) {
-        $segStmt = $pdo->prepare("SELECT fuel_percentage FROM trip_segments WHERE device_id = ? ORDER BY id DESC LIMIT 1");
+        $segStmt = $pdo->prepare("SELECT fuel_percentage FROM trip_segments WHERE device_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
         $segStmt->execute([(int)$device['id']]);
         $lastSegFuel = $segStmt->fetchColumn();
         if ($lastSegFuel !== false && is_numeric($lastSegFuel)) {
@@ -53,35 +54,57 @@ try {
         }
     }
     if ($currentFuelPct === null) {
-        $currentFuelPct = 50.0; // Neutral fallback if no sensor or segment exists yet
+        $currentFuelPct = 50.0;
     }
 
     // B. Get ML predicted rate (or fallback to 0.025 L/km)
-    $mlStmt = $pdo->prepare("SELECT predicted_consumption_rate FROM ml_predictions WHERE user_id = ? ORDER BY id DESC LIMIT 1");
+    $mlStmt = $pdo->prepare("SELECT predicted_consumption_rate FROM ml_predictions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
     $mlStmt->execute([$userId]);
     $mlRateRaw = $mlStmt->fetchColumn();
     $mlAvailable = ($mlRateRaw !== false && (float)$mlRateRaw > 0);
     $mlRate = $mlAvailable ? (float)$mlRateRaw : 0.025;
 
-    // C. Get Tank Capacity (from motorcycle or fallback to setting)
+    // C. Get Motorcycle Tank Capacity + Preferred Fuel Type
     $tankCapacity = user_tank_liters($pdo, $userId);
+    $motoFuelType = '';
+    try {
+        $mStmt = $pdo->prepare("SELECT fuelType FROM motorcycles WHERE userID = ? LIMIT 1");
+        $mStmt->execute([$userId]);
+        $motoFuelType = strtolower(trim((string)($mStmt->fetchColumn() ?: '')));
+    } catch (Throwable $e) {
+        $motoFuelType = '';
+    }
 
-    // D. Calculate Safe Range (Keep 15% reserve fuel to avoid running dry)
+    // D. Calculate Safe Range & Predictive Riding Time (Keep 15% reserve fuel)
     $currentLiters = ($currentFuelPct / 100.0) * $tankCapacity;
     $safeLiters = $currentLiters * 0.85;
     $maxSafeRangeKm = $safeLiters / max(0.005, $mlRate);
+    $avgSpeedKmh = $device ? ml_user_avg_riding_speed_kmh($pdo, $userId, (int)$device['id']) : 28.0;
+    $safeRideTimeMin = (int)round(($maxSafeRangeKm / max(1.0, $avgSpeedKmh)) * 60);
 
     // ============================================================
-    // 2. FETCH AND FILTER STATIONS ALONG ROUTE
+    // 2. FETCH ALL ACTIVE STATIONS + PRICES
     // ============================================================
     $stmt = $pdo->query("
-        SELECT s.id, s.name, s.brand, s.lat, s.lng,
-               (SELECT MIN(price) FROM fuel_prices WHERE station_id = s.id AND price > 0) AS cheapest_price,
-               (SELECT ft.display_name FROM fuel_prices fp JOIN fuel_types ft ON ft.id = fp.fuel_type_id WHERE fp.station_id = s.id AND fp.price > 0 ORDER BY fp.price ASC LIMIT 1) AS fuel_name
+        SELECT s.id, s.name, s.brand, s.address, s.lat, s.lng
         FROM stations s
         WHERE s.status = 'active'
     ");
     $stations = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $pricesByStation = [];
+    if (!empty($stations)) {
+        $pStmt = $pdo->query("
+            SELECT fp.station_id, LOWER(ft.key_name) AS fuel_key, ft.display_name, fp.price
+            FROM fuel_prices fp
+            JOIN fuel_types ft ON ft.id = fp.fuel_type_id
+            WHERE fp.price > 0
+            ORDER BY fp.price ASC
+        ");
+        foreach ($pStmt->fetchAll(PDO::FETCH_ASSOC) as $pr) {
+            $pricesByStation[(int)$pr['station_id']][] = $pr;
+        }
+    }
 
     $cumulativeDistances = [0.0];
     $totalDist = 0.0;
@@ -90,34 +113,87 @@ try {
         $cumulativeDistances[] = $totalDist;
     }
 
+    $startPt = $routeCoords[0];
+    $endPt   = $routeCoords[count($routeCoords) - 1];
+
     $stationsAlongRoute = [];
     foreach ($stations as $station) {
-        $routeData = getRouteDistanceAndProgress((float)$station['lat'], (float)$station['lng'], $routeCoords, $cumulativeDistances);
-        if ($routeData['detour_km'] <= $detourRadiusKm) {
+        $sid = (int)$station['id'];
+        $sLat = (float)$station['lat'];
+        $sLng = (float)$station['lng'];
+
+        $routeData = getRouteDistanceAndProgress($sLat, $sLng, $routeCoords, $cumulativeDistances);
+        $distStartDirect = haversine($startPt[0], $startPt[1], $sLat, $sLng);
+        $distEndDirect   = haversine($endPt[0], $endPt[1], $sLat, $sLng);
+
+        // Include station if within corridor of the route OR within corridor radius of start/end
+        $effectiveDetourKm = min($routeData['detour_km'], $distStartDirect, $distEndDirect);
+        if ($effectiveDetourKm <= $detourRadiusKm) {
             $distFromStart = $routeData['distance_from_start'];
-            $station['lat'] = (float)$station['lat'];
-            $station['lng'] = (float)$station['lng'];
+            if ($distStartDirect < $routeData['detour_km']) {
+                $distFromStart = $distStartDirect;
+            } elseif ($distEndDirect < $routeData['detour_km']) {
+                $distFromStart = $totalDist + $distEndDirect;
+            }
+
+            $stationPrices = $pricesByStation[$sid] ?? [];
+            $selectedPrice = null;
+            $selectedFuelName = null;
+            if (!empty($stationPrices)) {
+                if ($motoFuelType !== '') {
+                    foreach ($stationPrices as $sp) {
+                        if (strpos($sp['fuel_key'], $motoFuelType) !== false || strpos(strtolower($sp['display_name']), $motoFuelType) !== false) {
+                            $selectedPrice = (float)$sp['price'];
+                            $selectedFuelName = $sp['display_name'];
+                            break;
+                        }
+                    }
+                }
+                if ($selectedPrice === null) {
+                    $selectedPrice = (float)$stationPrices[0]['price'];
+                    $selectedFuelName = $stationPrices[0]['display_name'];
+                }
+            }
+
+            $station['id'] = $sid;
+            $station['lat'] = $sLat;
+            $station['lng'] = $sLng;
+            $station['cheapest_price'] = $selectedPrice;
+            $station['fuel_name'] = $selectedFuelName;
+            $station['all_prices'] = array_map(fn($p) => [
+                'label' => $p['display_name'],
+                'price' => (float)$p['price'],
+            ], $stationPrices);
             $station['distance_from_start'] = round($distFromStart, 2);
             $station['distance_from_route'] = round($routeData['detour_km'], 2);
+            $station['eta_minutes'] = max(1, (int)round(($distFromStart / max(1.0, $avgSpeedKmh)) * 60));
             $station['reachable'] = ($distFromStart <= $maxSafeRangeKm);
             $stationsAlongRoute[] = $station;
         }
     }
 
+    // Order all stations naturally along the route (start -> destination)
+    usort($stationsAlongRoute, function ($a, $b) {
+        return $a['distance_from_start'] <=> $b['distance_from_start'];
+    });
+
     // ============================================================
-    // 3. RECOMMENDATIONS (Prefer reachable stations first)
+    // 3. RECOMMENDATIONS (Nearest, Cheapest, Best Overall)
     // ============================================================
     $nearestStation = null;
     $cheapestStation = null;
+    $bestValueStation = null;
 
     if (!empty($stationsAlongRoute)) {
         $reachable = array_values(array_filter($stationsAlongRoute, fn($s) => !empty($s['reachable'])));
         $pool = !empty($reachable) ? $reachable : $stationsAlongRoute;
 
+        // A. Nearest along route
         $nearestList = $pool;
         usort($nearestList, fn($a, $b) => $a['distance_from_start'] <=> $b['distance_from_start']);
         $nearestStation = $nearestList[0];
 
+        // B. Cheapest valid price along route
         $pricedStations = array_values(array_filter($pool, fn($s) => $s['cheapest_price'] !== null && (float)$s['cheapest_price'] > 0));
         if (!empty($pricedStations)) {
             usort($pricedStations, function ($a, $b) {
@@ -126,37 +202,45 @@ try {
                 return $a['distance_from_start'] <=> $b['distance_from_start'];
             });
             $cheapestStation = $pricedStations[0];
-        }
 
-        usort($stationsAlongRoute, function ($a, $b) {
-            if ($a['reachable'] !== $b['reachable']) return $a['reachable'] ? -1 : 1;
-            $aHas = $a['cheapest_price'] !== null && (float)$a['cheapest_price'] > 0;
-            $bHas = $b['cheapest_price'] !== null && (float)$b['cheapest_price'] > 0;
-            if ($aHas !== $bHas) return $aHas ? -1 : 1;
-            if ($aHas && $bHas) {
-                $priceCmp = (float)$a['cheapest_price'] <=> (float)$b['cheapest_price'];
-                if ($priceCmp !== 0) return $priceCmp;
-            }
-            return $a['distance_from_start'] <=> $b['distance_from_start'];
-        });
+            // C. Best Overall (Fill cost + round-trip detour fuel cost + slight preference for direct route convenience)
+            $litersToFill = max(0.5, $tankCapacity * (1.0 - ($currentFuelPct / 100.0)));
+            usort($pricedStations, function ($a, $b) use ($litersToFill, $mlRate) {
+                $costA = ($litersToFill + ($a['distance_from_route'] * 2.0 * $mlRate)) * (float)$a['cheapest_price'];
+                $costB = ($litersToFill + ($b['distance_from_route'] * 2.0 * $mlRate)) * (float)$b['cheapest_price'];
+                $cmp = $costA <=> $costB;
+                if (abs($costA - $costB) < 1.0) {
+                    return $a['distance_from_route'] <=> $b['distance_from_route'];
+                }
+                return $cmp;
+            });
+            $bestValueStation = $pricedStations[0];
+        } else {
+            $bestValueStation = $nearestStation;
+        }
     }
 
     echo json_encode([
         'success' => true,
         'smart_data' => [
-            'current_fuel_pct'  => round($currentFuelPct, 1),
-            'fuel_is_live'      => $fuelIsLive,
-            'max_safe_range_km' => round($maxSafeRangeKm, 1),
-            'total_route_km'    => round($totalDist, 1),
-            'needs_refuel'      => ($totalDist > $maxSafeRangeKm),
-            'ml_rate_l_per_km'  => round($mlRate, 5),
-            'ml_available'      => $mlAvailable,
-            'tank_liters'       => $tankCapacity,
+            'current_fuel_pct'   => round($currentFuelPct, 1),
+            'fuel_is_live'       => $fuelIsLive,
+            'max_safe_range_km'  => round($maxSafeRangeKm, 1),
+            'total_route_km'     => round($totalDist, 1),
+            'avg_speed_kmh'      => $avgSpeedKmh,
+            'estimated_trip_min' => max(1, (int)round(($totalDist / max(1.0, $avgSpeedKmh)) * 60)),
+            'safe_ride_time_min' => $safeRideTimeMin,
+            'needs_refuel'       => ($totalDist > $maxSafeRangeKm),
+            'ml_rate_l_per_km'   => round($mlRate, 5),
+            'ml_available'       => $mlAvailable,
+            'tank_liters'        => $tankCapacity,
+            'corridor_km'        => $detourRadiusKm,
+            'station_count'      => count($stationsAlongRoute),
         ],
         'nearest'    => $nearestStation,
         'cheapest'   => $cheapestStation,
-        'best_value' => $cheapestStation,
-        'stations'   => array_slice($stationsAlongRoute, 0, 15),
+        'best_value' => $bestValueStation,
+        'stations'   => $stationsAlongRoute,
     ]);
 } catch (Throwable $e) {
     error_log('plan_trip.php: ' . $e->getMessage());

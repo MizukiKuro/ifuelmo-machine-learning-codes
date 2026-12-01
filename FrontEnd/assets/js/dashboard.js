@@ -7,6 +7,7 @@
     const percentBig = document.getElementById('fuelPercentBig');
     const litersBig = document.getElementById('fuelLitersBig');
     const rangeEl = document.getElementById('dashRange');
+    const refuelTimeEl = document.getElementById('dashRefuelTime');
     const tankCapEl = document.getElementById('dashTankCapacity');
     const lastSyncEl = document.getElementById('dashLastSync');
     const syncIconEl = document.getElementById('dashSyncIcon');
@@ -20,6 +21,7 @@
     const closeOnlineModalBtn = document.getElementById('closeOnlineModalBtn');
 
     const DEFAULT_KM_PER_L = 12.8;
+    const SMART_RESERVE_MINUTES = 20;   // dynamic riding reserve to safely locate & reach a station
     const MAX_ARC_LENGTH = 125;
     const POLL_RATE_MS = 15000;         // poll live data every 15s
     const OFFLINE_THRESHOLD_MS = 25000; // older than 25s → offline
@@ -29,8 +31,8 @@
     let forceOfflineMode = false;
     let isFetching = false;
     let mlRate = null;
-    let alertThreshold = 25;
-    let activeTankLiters = window.IFUELMO_TANK_LITERS || 4.2; 
+    let avgSpeedKmh = 28.0;
+    let activeTankLiters = window.IFUELMO_TANK_LITERS || 4.2;
     let lastValidData = { percent: 0, liters: 0, capacity: activeTankLiters };
     let nextPollAt = Date.now() + POLL_RATE_MS;
 
@@ -54,43 +56,74 @@
     function showOnlineModal() { if (onlineModal) { onlineModal.classList.remove('hidden'); setTimeout(() => onlineModal.classList.add('hidden'), 4000); } }
     function hideOfflineModal() { if (offlineModal) offlineModal.classList.add('hidden'); forceOfflineMode = false; }
 
+    function formatDurationCompact(mins) {
+        const m = Math.max(0, Math.round(mins));
+        if (m >= 60) {
+            const h = Math.floor(m / 60);
+            const rem = m % 60;
+            return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+        }
+        return `${m}m`;
+    }
+
     function updateUI(percent, liters, tankCapacity, isOnline) {
         if (badge) badge.className = 'live-badge ' + (isOnline ? 'online' : 'offline');
         if (badgeText) badgeText.textContent = isOnline ? 'Live' : 'Offline';
 
-        const effectiveTank  = (tankCapacity && Number(tankCapacity) > 0) ? Number(tankCapacity) : activeTankLiters;
-        const numericLiters  = (liters != null && !isNaN(Number(liters)))
+        const effectiveTank = (tankCapacity && Number(tankCapacity) > 0) ? Number(tankCapacity) : activeTankLiters;
+        const numericLiters = (liters != null && !isNaN(Number(liters)))
             ? Math.max(0, Number(liters))
             : ((percent != null && !isNaN(Number(percent))) ? Math.max(0, (Number(percent) / 100) * effectiveTank) : 0);
-        const displayLiters  = numericLiters.toFixed(1);
+        const displayLiters = numericLiters.toFixed(1);
         const displayPercent = (percent != null) ? Math.round(percent) : 0;
 
-        // Calculate estimated range for both online and offline (last read) states
-        const estRangeKm = (mlRate && mlRate > 0)
-            ? (numericLiters / mlRate)
-            : (numericLiters * DEFAULT_KM_PER_L);
+        // Calculate estimated range & dynamic consumption-aware smart refuel reserve
+        const effectiveRate = (mlRate && mlRate > 0) ? mlRate : (1 / DEFAULT_KM_PER_L);
+        const estRangeKm = numericLiters / effectiveRate;
+        const fullRangeKm = effectiveTank / effectiveRate;
+        const smartReserveKm = Math.min(
+            fullRangeKm * 0.25,
+            Math.max(4.0, (Math.max(10, avgSpeedKmh) * SMART_RESERVE_MINUTES) / 60)
+        );
+        const kmUntilReserve = Math.max(0, estRangeKm - smartReserveKm);
+        const minsUntilRefuel = (kmUntilReserve / Math.max(10, avgSpeedKmh)) * 60;
+        const totalMinsLeft = (estRangeKm / Math.max(10, avgSpeedKmh)) * 60;
+        const isLowFuel = isOnline && displayPercent > 0 && estRangeKm <= smartReserveKm;
 
         if (percentBig) percentBig.innerHTML = displayPercent + '<span>%</span>';
         if (litersBig) litersBig.textContent = displayLiters;
         if (rangeEl) rangeEl.textContent = Math.max(0, Math.round(estRangeKm));
+        if (refuelTimeEl) {
+            if (displayPercent <= 0) refuelTimeEl.textContent = '—';
+            else if (estRangeKm <= smartReserveKm) refuelTimeEl.textContent = 'Now!';
+            else refuelTimeEl.textContent = '~' + formatDurationCompact(minsUntilRefuel);
+        }
         if (tankCapEl && tankCapacity) { tankCapEl.textContent = Number(tankCapacity).toFixed(1); activeTankLiters = Number(tankCapacity); }
+
+        if (lowFuelBanner) {
+            lowFuelBanner.classList.toggle('hidden', !isLowFuel);
+            const bannerTextEl = document.getElementById('lowFuelBannerText');
+            if (bannerTextEl && isLowFuel) {
+                bannerTextEl.textContent = `Low fuel — ~${Math.max(0, Math.round(estRangeKm))} km (~${formatDurationCompact(totalMinsLeft)} riding) left!`;
+            }
+        }
 
         if (gaugeFill) {
             const offset = MAX_ARC_LENGTH - ((displayPercent / 100) * MAX_ARC_LENGTH);
             gaugeFill.style.strokeDashoffset = offset;
-            if (displayPercent < alertThreshold) gaugeFill.style.stroke = '#ef4444';
-            else if (displayPercent < alertThreshold + 25) gaugeFill.style.stroke = '#eab308';
+            if (displayPercent > 0 && estRangeKm <= smartReserveKm) gaugeFill.style.stroke = '#ef4444';
+            else if (displayPercent > 0 && estRangeKm <= smartReserveKm * 2) gaugeFill.style.stroke = '#eab308';
             else gaugeFill.style.stroke = '#22c55e';
         }
 
-        // --- SMART LOW FUEL MODAL LOGIC ---
+        // --- SMART DYNAMIC LOW FUEL MODAL LOGIC ---
         const lowFuelModal = document.getElementById('lowFuelModal');
-        
-        if (displayPercent > 0 && displayPercent < alertThreshold && isOnline) {
+
+        if (isLowFuel) {
             // Check if we are currently in a Snooze period
             const snoozeUntil = localStorage.getItem('lowFuelSnoozeUntil');
             const now = Date.now();
-            
+
             if (snoozeUntil && now < parseInt(snoozeUntil)) {
                 // We are in snooze mode, do not show popup
             } else {
@@ -101,11 +134,15 @@
                 // Check if 5 seconds have passed since the last popup (Spam logic)
                 const lastAlert = localStorage.getItem('lastLowFuelAlert');
                 if (!lastAlert || (now - parseInt(lastAlert)) > 5000) {
-                    
-                    // Update modal text
-                    document.getElementById('alertThresholdText').textContent = alertThreshold;
-                    document.getElementById('currentFuelText').textContent = displayPercent;
-                    
+
+                    // Update modal text dynamically from range & riding time
+                    const lowRangeEl = document.getElementById('lowFuelRangeText');
+                    const lowTimeEl = document.getElementById('lowFuelTimeText');
+                    const curFuelEl = document.getElementById('currentFuelText');
+                    if (lowRangeEl) lowRangeEl.textContent = `~${Math.max(0, Math.round(estRangeKm))} km`;
+                    if (lowTimeEl) lowTimeEl.textContent = `~${formatDurationCompact(totalMinsLeft)}`;
+                    if (curFuelEl) curFuelEl.textContent = displayPercent;
+
                     // Show the modal
                     if (lowFuelModal && lowFuelModal.classList.contains('hidden')) {
                         lowFuelModal.classList.remove('hidden');
@@ -115,10 +152,10 @@
                 }
             }
         } else {
-            // Fuel is safe (above threshold or 0%)
+            // Fuel is safe (outside dynamic reserve or 0%)
             if (lowFuelModal) lowFuelModal.classList.add('hidden');
-            // Clear all alarms if fuel is back up
-            if (displayPercent >= alertThreshold) {
+            // Clear all alarms if fuel is back above reserve
+            if (estRangeKm > smartReserveKm) {
                 localStorage.removeItem('lowFuelSnoozeUntil');
                 localStorage.removeItem('lastLowFuelAlert');
             }
@@ -126,13 +163,13 @@
     }
 
     // --- SNOOZE FUNCTION ---
-    window.snoozeLowFuel = function() {
+    window.snoozeLowFuel = function () {
         const snoozeMs = 5 * 60 * 1000; // 5 minutes in milliseconds
         const snoozeUntil = Date.now() + snoozeMs;
-        
+
         localStorage.setItem('lowFuelSnoozeUntil', snoozeUntil.toString());
         document.getElementById('lowFuelModal').classList.add('hidden');
-        
+
         // Show a toast
         if (window.showCustomToast) {
             window.showCustomToast('⚠️ Low fuel alert snoozed for 5 minutes.', 'error');
@@ -140,13 +177,13 @@
     };
 
     // --- STATION FINDER FUNCTIONS ---
-    window.findNearestStation = async function() {
+    window.findNearestStation = async function () {
         document.getElementById('lowFuelModal').classList.add('hidden');
         sessionStorage.setItem('lowFuelDismissed', 'true');
-        
+
         // Switch to Map tab
         document.querySelector('.menu-item[data-target="mapPage"]').click();
-        
+
         // Trigger the map's locate and scan logic
         setTimeout(() => {
             document.getElementById('scanNearestBtn').click();
@@ -156,13 +193,13 @@
         }, 500);
     };
 
-    window.findCheapestStation = async function() {
+    window.findCheapestStation = async function () {
         document.getElementById('lowFuelModal').classList.add('hidden');
         sessionStorage.setItem('lowFuelDismissed', 'true');
-        
+
         // Switch to Map tab
         document.querySelector('.menu-item[data-target="mapPage"]').click();
-        
+
         // Trigger the map's locate and scan logic
         setTimeout(() => {
             document.getElementById('scanNearestBtn').click();
@@ -180,6 +217,7 @@
             const data = await res.json();
             if (data && data.available !== false && Number(data.predicted_consumption_rate) > 0) {
                 mlRate = Number(data.predicted_consumption_rate);
+                if (Number(data.avg_speed_kmh) > 0) avgSpeedKmh = Number(data.avg_speed_kmh);
                 if (mlNoticeEl) {
                     if (data.low_confidence && data.confidence_note) {
                         mlNoticeEl.textContent = '⚠ ' + data.confidence_note;
@@ -213,13 +251,12 @@
 
             if (data.success && data.paired) {
                 isPaired = true;
-                if (data.device?.alertThresholdPct != null) alertThreshold = Number(data.device.alertThresholdPct);
-                
+
                 if (data.reading && data.reading.created_at) {
                     const tsTime = new Date(data.reading.created_at).getTime();
                     const now = new Date().getTime();
                     const diffSeconds = (now - tsTime) / 1000;
-                    
+
                     // OUT OF RANGE SENSOR CHECK
                     let rawPct = Number(data.reading.fuelPercent);
                     if (rawPct < 0 || rawPct > 100) {
@@ -242,10 +279,10 @@
 
                     // FRESH DATA
                     lastValidData = { percent: rawPct, liters: data.reading.fuelLiters, capacity: data.device.tankLiters };
-                    
+
                     if (wasOffline) { wasOffline = false; hideOfflineModal(); showOnlineModal(); }
                     if (!forceOfflineMode) updateUI(lastValidData.percent, lastValidData.liters, lastValidData.capacity, true);
-                    
+
                     // SYNC TIME LOGIC
                     if (lastSyncEl) {
                         lastSyncEl.style.color = '#8b92a5'; // Reset color

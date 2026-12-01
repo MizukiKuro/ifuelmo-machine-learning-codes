@@ -14,8 +14,8 @@ try {
     // Fetch all active stations with their current cheapest price and trend
     $stmt = $pdo->query("
         SELECT s.id, s.name, s.brand,
-               (SELECT MIN(price) FROM fuel_prices WHERE station_id = s.id) AS current_price,
-               (SELECT ft.display_name FROM fuel_prices fp JOIN fuel_types ft ON ft.id = fp.fuel_type_id WHERE fp.station_id = s.id ORDER BY fp.price ASC LIMIT 1) AS fuel_name,
+               (SELECT MIN(price) FROM fuel_prices WHERE station_id = s.id AND price > 0) AS current_price,
+               (SELECT ft.display_name FROM fuel_prices fp JOIN fuel_types ft ON ft.id = fp.fuel_type_id WHERE fp.station_id = s.id AND fp.price > 0 ORDER BY fp.price ASC LIMIT 1) AS fuel_name,
                t.trend, t.predicted_price
         FROM stations s
         LEFT JOIN fuel_price_trends t ON t.station_id = s.id

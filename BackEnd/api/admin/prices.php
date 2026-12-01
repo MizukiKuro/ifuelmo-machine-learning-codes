@@ -17,6 +17,7 @@ function check_price_csrf() {
 }
 
 try {
+    ensure_ifuelmo_schema_integrity($pdo);
     if ($method === 'GET') {
         $stationId = (int)($_GET['station_id'] ?? 0);
         $fuelTypes = $pdo->query("SELECT id, key_name, display_name FROM fuel_types WHERE is_active=1 ORDER BY sort_order")->fetchAll();
@@ -36,13 +37,16 @@ try {
 
             $merged = [];
             foreach ($fuelTypes as $ft) {
+                $row = $current[$ft['id']] ?? null;
                 $merged[] = [
-                    'fuel_type_id'   => (int)$ft['id'],
-                    'fuel_key'       => $ft['key_name'],
-                    'display_name'   => $ft['display_name'],
-                    'price'          => isset($current[$ft['id']]) ? (float)$current[$ft['id']]['price'] : null,
-                    'updated_at'     => $current[$ft['id']]['updated_at'] ?? null,
-                    'updated_by'     => $current[$ft['id']]['updated_by'] ?? null,
+                    'fuel_type_id'       => (int)$ft['id'],
+                    'fuel_key'           => $ft['key_name'],
+                    'display_name'       => $ft['display_name'],
+                    'price'              => $row !== null ? (float)$row['price'] : null,
+                    'price_source'       => $row['price_source'] ?? null,
+                    'is_manual_override' => $row !== null ? (int)($row['is_manual_override'] ?? 1) : 0,
+                    'updated_at'         => $row['updated_at'] ?? null,
+                    'updated_by'         => $row['updated_by'] ?? null,
                 ];
             }
             admin_json(['success' => true, 'fuel_types' => $fuelTypes, 'prices' => $merged]);
@@ -52,7 +56,7 @@ try {
         $rows = $pdo->query("
             SELECT s.id AS station_id, s.name AS station_name, s.brand,
                    ft.id AS fuel_type_id, ft.key_name, ft.display_name,
-                   fp.price, fp.updated_at
+                   fp.price, fp.price_source, fp.is_manual_override, fp.updated_at
             FROM stations s
             LEFT JOIN fuel_prices fp ON fp.station_id = s.id
             LEFT JOIN fuel_types ft ON ft.id = fp.fuel_type_id
@@ -65,9 +69,32 @@ try {
     if ($method === 'POST') {
         check_price_csrf();
         $b = body();
-        $stationId   = (int)($b['station_id']    ?? 0);
-        $fuelTypeId  = (int)($b['fuel_type_id']  ?? 0);
-        $price       = (float)($b['price']       ?? 0);
+        $stationId      = (int)($b['station_id']   ?? 0);
+        $fuelTypeId     = (int)($b['fuel_type_id'] ?? 0);
+        $unlockOverride = !empty($b['unlock_override']);
+        $price          = (float)($b['price']      ?? 0);
+
+        if ($unlockOverride) {
+            if ($stationId <= 0 || $fuelTypeId <= 0) {
+                admin_json(['success' => false, 'message' => 'station_id and fuel_type_id are required'], 422);
+            }
+            $upd = $pdo->prepare("
+                UPDATE fuel_prices
+                   SET price_source = 'online_sync',
+                       is_manual_override = 0,
+                       updated_by = ?
+                 WHERE station_id = ? AND fuel_type_id = ?
+            ");
+            $upd->execute([$adminId, $stationId, $fuelTypeId]);
+            if ($upd->rowCount() === 0) {
+                $chk = $pdo->prepare("SELECT 1 FROM fuel_prices WHERE station_id=? AND fuel_type_id=?");
+                $chk->execute([$stationId, $fuelTypeId]);
+                if (!$chk->fetch()) {
+                    admin_json(['success' => false, 'message' => 'No existing price row to unlock'], 404);
+                }
+            }
+            admin_json(['success' => true, 'unlocked' => true, 'is_manual_override' => 0]);
+        }
 
         if ($stationId <= 0 || $fuelTypeId <= 0 || $price <= 0) {
             admin_json(['success' => false, 'message' => 'station_id, fuel_type_id, valid price are required'], 422);
@@ -89,11 +116,15 @@ try {
         $oldPrice = $oldPrice !== false ? (float)$oldPrice : null;
 
         $pdo->beginTransaction();
-        // Upsert
+        // Upsert with manual override protection
         $pdo->prepare("
-            INSERT INTO fuel_prices (station_id, fuel_type_id, price, updated_by)
-            VALUES (?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE price = VALUES(price), updated_by = VALUES(updated_by)
+            INSERT INTO fuel_prices (station_id, fuel_type_id, price, price_source, is_manual_override, updated_by)
+            VALUES (?, ?, ?, 'admin_manual', 1, ?)
+            ON DUPLICATE KEY UPDATE
+                price = VALUES(price),
+                price_source = 'admin_manual',
+                is_manual_override = 1,
+                updated_by = VALUES(updated_by)
         ")->execute([$stationId, $fuelTypeId, $price, $adminId]);
 
         // History

@@ -57,7 +57,7 @@ try {
     }
 
     if ($fuelPct === null) {
-        $segFuel = $pdo->prepare("SELECT fuel_percentage FROM trip_segments WHERE device_id = ? ORDER BY id DESC LIMIT 1");
+        $segFuel = $pdo->prepare("SELECT fuel_percentage FROM trip_segments WHERE device_id = ? ORDER BY created_at DESC, id DESC LIMIT 1");
         $segFuel->execute([$deviceId]);
         $val = $segFuel->fetchColumn();
         $fuelPct = $val !== false ? max(0.0, min(100.0, (float)$val)) : 50.0;

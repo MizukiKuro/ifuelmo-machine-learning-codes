@@ -5,6 +5,7 @@
 // ============================================================
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/csrf.php';
+require_once __DIR__ . '/schema_repair.php';
 
 function admin_json($data, int $code = 200): void {
     http_response_code($code);
@@ -111,7 +112,7 @@ function get_setting(PDO $pdo, string $key, $default = null) {
 function pager(PDO $pdo, string $sqlCount, string $sqlPage, array $params,
                int $page = 1, int $limit = 20): array {
     $page   = max(1, $page);
-    $limit  = max(1, min(200, $limit));
+    $limit  = max(1, min(500, $limit));
     $offset = ($page - 1) * $limit;
 
     $stmt = $pdo->prepare($sqlCount);

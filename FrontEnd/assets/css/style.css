@@ -848,3 +848,541 @@ input:checked + .slider:before {
     color: #8b92a5;
     background: rgba(139,146,165,0.12);
 }
+
+/* ============================================================
+   IFUEL-MO LIVE NAVIGATION (WAZE / GOOGLE MAPS HUD)
+   ============================================================ */
+.menu-item-ifuelmo {
+    background: linear-gradient(90deg, rgba(34, 197, 94, 0.14), rgba(0, 180, 216, 0.10));
+    border: 1px solid rgba(34, 197, 94, 0.28);
+    color: #fff;
+    font-weight: 700;
+}
+.menu-item-ifuelmo.active {
+    background: var(--accent-green);
+    border-color: var(--accent-green);
+    color: #000;
+}
+.nav-brand-logo {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    object-fit: contain;
+    flex-shrink: 0;
+}
+.nav-brand-title {
+    flex: 1;
+    letter-spacing: 0.3px;
+}
+.nav-live-pill {
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #22c55e;
+    color: #052e16;
+}
+.menu-item-ifuelmo.active .nav-live-pill {
+    background: #052e16;
+    color: #22c55e;
+}
+
+#ifuelmoNavPage {
+    display: none;
+    position: relative;
+    flex: 1;
+    height: calc(100vh - 72px);
+    overflow: hidden;
+    padding-bottom: 0;
+    background: #e2e8f0;
+}
+#ifuelmoNavPage .leaflet-container {
+    background: #e2e8f0;
+}
+.ifuelmo-compass-icon {
+    transition: transform 0.12s linear;
+}
+#ifuelmoNavPage.active {
+    display: block;
+}
+.ifuelmo-nav-map {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+}
+
+.ifuelmo-nav-hud-top {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    right: 10px;
+    z-index: 900;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    pointer-events: none;
+}
+.ifuelmo-hud-main-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+.ifuelmo-hud-fuel-pill,
+.ifuelmo-hud-speed-pill,
+.ifuelmo-hud-telemetry-strip,
+.ifuelmo-recommend-banner {
+    pointer-events: auto;
+    background: rgba(16, 22, 36, 0.88);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.ifuelmo-hud-fuel-pill {
+    flex: 1;
+    min-width: 0;
+    border-radius: 14px;
+    padding: 8px 11px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    border-left: 4px solid #22c55e;
+}
+.ifuelmo-hud-fuel-pill.state-warn { border-left-color: #eab308; }
+.ifuelmo-hud-fuel-pill.state-low { border-left-color: #ef4444; }
+.ifuelmo-hud-logo-wrap {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(34, 197, 94, 0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+.ifuelmo-hud-logo {
+    width: 24px;
+    height: 24px;
+    object-fit: contain;
+}
+.ifuelmo-hud-fuel-info { min-width: 0; flex: 1; }
+.ifuelmo-hud-fuel-primary {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+}
+.ifuelmo-hud-fuel-primary strong {
+    font-size: 20px;
+    font-weight: 800;
+    line-height: 1.05;
+    color: #fff;
+}
+.ifuelmo-muted-chip {
+    font-size: 11px;
+    font-weight: 600;
+    color: #94a3b8;
+}
+.ifuelmo-hud-fuel-sub {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: #cbd5e1;
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ifuelmo-hud-speed-pill {
+    border-radius: 14px;
+    padding: 7px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+.ifuelmo-speed-circle {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: rgba(59, 130, 246, 0.14);
+    border: 2px solid #3b82f6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+}
+.ifuelmo-speed-circle strong {
+    font-size: 16px;
+    font-weight: 800;
+    color: #fff;
+}
+.ifuelmo-speed-circle span {
+    font-size: 8px;
+    font-weight: 700;
+    color: #93c5fd;
+    text-transform: uppercase;
+    margin-top: 1px;
+}
+.ifuelmo-status-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+}
+.ifuelmo-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(0, 180, 216, 0.16);
+    color: #38bdf8;
+}
+.ifuelmo-status-badge .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+}
+.ifuelmo-status-badge.recording { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+.ifuelmo-status-badge.ready { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
+.ifuelmo-status-badge.offline { background: rgba(234, 179, 8, 0.18); color: #facc15; }
+.ifuelmo-status-badge.gps_error { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+.ifuelmo-seg-chip {
+    font-size: 10px;
+    color: #94a3b8;
+    font-weight: 600;
+}
+
+.ifuelmo-hud-telemetry-strip {
+    border-radius: 11px;
+    padding: 6px 11px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11px;
+}
+.ifuelmo-telemetry-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: #e2e8f0;
+    font-weight: 600;
+    min-width: 0;
+}
+.ifuelmo-telemetry-item i { color: #38bdf8; }
+.ifuelmo-telemetry-metrics {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: #94a3b8;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.ifuelmo-dot-sep { opacity: 0.45; }
+.ifuelmo-scan-pulse {
+    color: #4ade80;
+    font-weight: 700;
+}
+
+.ifuelmo-recommend-banner {
+    border-radius: 13px;
+    padding: 9px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    background: linear-gradient(135deg, rgba(16, 36, 28, 0.92), rgba(15, 23, 42, 0.92));
+}
+.ifuelmo-recommend-banner.approaching {
+    border-color: #f59e0b;
+    background: linear-gradient(135deg, rgba(69, 39, 10, 0.95), rgba(17, 24, 39, 0.94));
+}
+.ifuelmo-rec-left { min-width: 0; flex: 1; cursor: pointer; }
+.ifuelmo-rec-eyebrow {
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    color: #4ade80;
+    margin-bottom: 2px;
+}
+.ifuelmo-recommend-banner.approaching .ifuelmo-rec-eyebrow { color: #fbbf24; }
+.ifuelmo-rec-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: #fff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ifuelmo-rec-meta {
+    font-size: 11px;
+    color: #cbd5e1;
+    margin-top: 1px;
+}
+.ifuelmo-rec-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+.ifuelmo-rec-price {
+    font-size: 14px;
+    font-weight: 800;
+    color: #4ade80;
+}
+.ifuelmo-rec-go-btn {
+    background: #22c55e;
+    color: #052e16;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 11px;
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.ifuelmo-nav-fab-col {
+    position: absolute;
+    right: 12px;
+    bottom: 130px;
+    z-index: 900;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+}
+.ifuelmo-nav-page.sheet-expanded .ifuelmo-nav-fab-col {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(10px);
+}
+.ifuelmo-fab {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: rgba(16, 22, 36, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #e2e8f0;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.ifuelmo-fab.active {
+    background: #3b82f6;
+    border-color: #93c5fd;
+    color: #fff;
+}
+
+.ifuelmo-nav-sheet {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 950;
+    background: rgba(17, 23, 38, 0.96);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.6);
+    display: flex;
+    flex-direction: column;
+    height: 112px;
+    max-height: 64%;
+    transition: height 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    overflow: hidden;
+}
+.ifuelmo-nav-sheet.expanded {
+    height: 62%;
+}
+.ifuelmo-sheet-header {
+    background: transparent;
+    border: none;
+    width: 100%;
+    padding: 8px 14px 10px;
+    color: #fff;
+    cursor: pointer;
+    text-align: left;
+    flex-shrink: 0;
+}
+.ifuelmo-sheet-handle {
+    display: block;
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.45);
+    margin: 0 auto 8px;
+}
+.ifuelmo-sheet-title-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+}
+.ifuelmo-sheet-title-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    min-width: 0;
+}
+.ifuelmo-nearest-chip {
+    font-size: 11px;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ifuelmo-sheet-title-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    font-size: 12px;
+    color: #94a3b8;
+}
+.ifuelmo-sheet-fuel-chip {
+    background: rgba(34, 197, 94, 0.16);
+    color: #4ade80;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 800;
+    font-size: 11px;
+}
+.ifuelmo-sheet-filters {
+    display: flex;
+    gap: 6px;
+    padding: 0 14px 10px;
+    overflow-x: auto;
+    flex-shrink: 0;
+}
+.ifuelmo-filter-chip {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #cbd5e1;
+    padding: 5px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.ifuelmo-filter-chip.active {
+    background: #22c55e;
+    border-color: #22c55e;
+    color: #052e16;
+    font-weight: 800;
+}
+.ifuelmo-sheet-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.ifuelmo-sheet-empty {
+    text-align: center;
+    padding: 18px 12px;
+    font-size: 12px;
+    color: #94a3b8;
+}
+
+.ifuelmo-nav-station-card {
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.ifuelmo-nav-station-card.is-best {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: rgba(20, 42, 34, 0.78);
+}
+.ifuelmo-nav-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    cursor: pointer;
+}
+.ifuelmo-nav-card-badges {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-bottom: 3px;
+}
+.ifuelmo-tag {
+    font-size: 9px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+}
+.ifuelmo-tag-best { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+.ifuelmo-tag-nearest { background: rgba(59, 130, 246, 0.22); color: #60a5fa; }
+.ifuelmo-tag-cheapest { background: rgba(234, 179, 8, 0.22); color: #facc15; }
+.ifuelmo-tag-near { background: rgba(0, 180, 216, 0.22); color: #38bdf8; }
+
+.ifuelmo-nav-card-actions {
+    display: flex;
+    gap: 6px;
+}
+.ifuelmo-nav-card-btn {
+    flex: 1;
+    padding: 6px 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    text-decoration: none;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+    color: #e2e8f0;
+}
+.ifuelmo-nav-card-btn.primary {
+    background: #22c55e;
+    border-color: #22c55e;
+    color: #052e16;
+}
+.ifuelmo-nav-card-btn.waze {
+    border-color: rgba(0, 211, 255, 0.4);
+    color: #38bdf8;
+}
+
+@keyframes ifuelmoPulseRing {
+    0% { transform: scale(0.75); opacity: 0.9; }
+    100% { transform: scale(1.85); opacity: 0; }
+}
+.ifuelmo-moto-pulse {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: rgba(59, 130, 246, 0.45);
+    animation: ifuelmoPulseRing 1.8s ease-out infinite;
+}

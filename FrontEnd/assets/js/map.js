@@ -15,8 +15,11 @@
     let isInitialized = false;
     let currentLocation = null;
     let watchId = null;
+    let locPollTimer = null;
+    let lastLocFixTs = 0;
     let allStations = []; 
     let currentBrand = 'all';
+    let currentFuelFilter = 'auto';
     let searchTerm = '';
 
     // ---------- Utils ----------
@@ -36,8 +39,22 @@
     }
 
     function cheapestPrice(station) {
-        if (!station.prices || !station.prices.length) return null;
-        return station.prices.reduce((a, b) => a.price <= b.price ? a : b);
+        if (!station) return null;
+        const active = Array.isArray(station.prices)
+            ? station.prices.filter(p => Number(p.price) > 0)
+            : [];
+        if (currentFuelFilter !== 'auto') {
+            const matched = active.find(p =>
+                String(p.fuel || '').toLowerCase() === currentFuelFilter ||
+                String(p.label || '').toLowerCase() === currentFuelFilter
+            );
+            return matched ? { price: Number(matched.price), label: matched.label } : null;
+        }
+        if (station.preferred_price != null && Number(station.preferred_price) > 0) {
+            return { price: Number(station.preferred_price), label: station.preferred_fuel || 'Fuel' };
+        }
+        if (!active.length) return null;
+        return active.reduce((a, b) => Number(a.price) <= Number(b.price) ? a : b);
     }
 
     // ---------- Map init ----------
@@ -70,6 +87,13 @@
     function setupFilters() {
         document.getElementById('userBrandFilter')?.addEventListener('change', function () {
             currentBrand = this.value;
+            renderStations();
+        });
+        document.getElementById('userFuelFilter')?.addEventListener('change', function () {
+            currentFuelFilter = this.value;
+            renderStations();
+        });
+        document.getElementById('userScanRadius')?.addEventListener('change', function () {
             renderStations();
         });
         document.getElementById('userSortOrder')?.addEventListener('change', function () {
@@ -110,16 +134,48 @@
     }
 
     // ---------- Live location marker ----------
+    function applyLivePosition(pos) {
+        lastLocFixTs = Date.now();
+        currentLocation = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        updateUserMarker(currentLocation.lat, currentLocation.lng);
+        if (allStations.length > 0) {
+            allStations.forEach(s => {
+                s.distance_km = calculateDistance(currentLocation.lat, currentLocation.lng, s.lat, s.lng);
+            });
+        }
+    }
+
     function startWatchingLocation() {
         if (!navigator.geolocation) return;
         watchId = navigator.geolocation.watchPosition(
-            (pos) => {
-                currentLocation = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-                updateUserMarker(currentLocation.lat, currentLocation.lng);
+            applyLivePosition,
+            () => {
+                navigator.geolocation.getCurrentPosition(
+                    applyLivePosition,
+                    () => {},
+                    { enableHighAccuracy: false, maximumAge: 5000, timeout: 12000 }
+                );
             },
-            () => { /* ignore */ },
-            { enableHighAccuracy: true, timeout: 15000 }
+            { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
         );
+
+        if (!locPollTimer) {
+            locPollTimer = setInterval(() => {
+                if (document.hidden || !navigator.geolocation) return;
+                if ((Date.now() - lastLocFixTs) < 6000) return;
+                navigator.geolocation.getCurrentPosition(
+                    applyLivePosition,
+                    () => {
+                        navigator.geolocation.getCurrentPosition(
+                            applyLivePosition,
+                            () => {},
+                            { enableHighAccuracy: false, maximumAge: 5000, timeout: 10000 }
+                        );
+                    },
+                    { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
+                );
+            }, 6000);
+        }
 
         if (window.DeviceOrientationEvent) {
             window.addEventListener('deviceorientationabsolute', handleOrientation, true);
@@ -156,7 +212,7 @@
         overlay?.classList.remove('hidden');
 
         try {
-            const res = await fetch('api/stations.php', { cache: 'no-store' });
+            const res = await fetch('api/stations.php?_t=' + Date.now(), { cache: 'no-store' });
             const data = await res.json();
             allStations = data.stations || [];
 
@@ -167,14 +223,43 @@
                 });
             }
 
-            // Populate the Brand Dropdown dynamically
+            // Populate Brand & Fuel Type Dropdowns dynamically
             const brandSel = document.getElementById('userBrandFilter');
             if (brandSel) {
                 const brands = new Set();
                 allStations.forEach(s => { if (s.brand) brands.add(s.brand); });
-                
-                brandSel.innerHTML = '<option value="all">All Brands</option>' + 
+
+                brandSel.innerHTML = '<option value="all">All Brands</option>' +
                     Array.from(brands).sort().map(b => `<option value="${b}">${b}</option>`).join('');
+            }
+
+            const fuelSel = document.getElementById('userFuelFilter');
+            if (fuelSel) {
+                const fuelMap = new Map();
+                if (data.available_fuels && typeof data.available_fuels === 'object') {
+                    Object.entries(data.available_fuels).forEach(([k, lbl]) => {
+                        fuelMap.set(String(k).toLowerCase(), String(lbl));
+                    });
+                }
+                allStations.forEach(s => {
+                    (s.prices || []).forEach(p => {
+                        if (Number(p.price) > 0 && p.fuel) {
+                            fuelMap.set(String(p.fuel).toLowerCase(), String(p.label || p.fuel));
+                        }
+                    });
+                });
+                const autoLabel = data.user_fuel_type
+                    ? `Auto (${data.user_fuel_type.charAt(0).toUpperCase() + data.user_fuel_type.slice(1)})`
+                    : 'Auto (All Fuels)';
+                const prevVal = currentFuelFilter;
+                fuelSel.innerHTML = `<option value="auto">${autoLabel}</option>` +
+                    Array.from(fuelMap.entries()).map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('');
+                if (prevVal !== 'auto' && fuelMap.has(prevVal)) {
+                    fuelSel.value = prevVal;
+                } else {
+                    currentFuelFilter = 'auto';
+                    fuelSel.value = 'auto';
+                }
             }
 
             renderStations();
@@ -283,14 +368,25 @@
 
             L.marker([station.lat, station.lng], { icon }).addTo(markersLayer).bindPopup(popupHtml);
 
+            const allPricesHtml = (station.prices && station.prices.length)
+                ? station.prices
+                    .filter(p => Number(p.price) > 0)
+                    .map(p => `<span style="display:inline-block; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:4px; padding:2px 6px; font-size:10px; color:#cbd5e1; margin:2px 4px 0 0;">${p.label}: <strong style="color:#22c55e;">${formatPrice(p.price)}</strong></span>`)
+                    .join('')
+                : '<span style="font-size:10px; color:var(--text-muted);">No prices set</span>';
+
             cardList.innerHTML += `
                 <div class="station-card card-green" onclick="window.map.flyTo([${station.lat}, ${station.lng}], 16)">
                     <div class="brand-icon" style="background:#22c55e20; color:#22c55e; border:1px solid #22c55e50;"><i class="fas fa-gas-pump"></i></div>
                     <div class="station-info">
                         <h4>${station.name}</h4>
                         <p><i class="fas fa-location-arrow"></i> ${distKm.toFixed(2)} km away</p>
+                        <div style="margin-top:4px; display:flex; flex-wrap:wrap;">${allPricesHtml}</div>
                     </div>
-                    <div class="station-price">${best ? formatPrice(best.price) : '—'}</div>
+                    <div class="station-price" style="text-align:right;">
+                        <div>${best ? formatPrice(best.price) : '—'}</div>
+                        ${best && best.label ? `<div style="font-size:10px; color:var(--text-muted); font-weight:500;">${best.label}</div>` : ''}
+                    </div>
                 </div>`;
         });
     }

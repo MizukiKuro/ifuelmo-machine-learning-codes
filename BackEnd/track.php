@@ -5,6 +5,7 @@
 session_start();
 header('Content-Type: application/json');
 require_once __DIR__ . '/includes/ml_client.php';
+require_once __DIR__ . '/includes/trip_repair.php';
 
 // === TEST MODE ===
 define('FUEL_TEST_MODE',        false);
@@ -12,8 +13,9 @@ define('FUEL_TEST_START_PCT',   90.00);
 define('FUEL_TEST_PCT_PER_KM',  2.00);
 
 // === GPS PLAUSIBILITY ===
-define('MAX_SEGMENT_KM',  10.0);
-define('MAX_SPEED_KMH',   120.0);
+define('MAX_SEGMENT_KM',       10.0);
+define('MAX_SPEED_KMH',        120.0);
+define('MIN_RIDING_SPEED_KMH', 7.0);
 // =======================
 
 if (!isset($_SESSION['user_id'])) {
@@ -29,10 +31,15 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 
 $userId = (int)$_SESSION['user_id'];
 
-$deviceId  = filter_input(INPUT_POST, 'device_id',        FILTER_VALIDATE_INT);
-$fuelPctIn = filter_input(INPUT_POST, 'fuel_percentage',  FILTER_VALIDATE_FLOAT);
-$gpsLat    = filter_input(INPUT_POST, 'gps_lat',          FILTER_VALIDATE_FLOAT);
-$gpsLng    = filter_input(INPUT_POST, 'gps_lng',          FILTER_VALIDATE_FLOAT);
+$deviceId        = filter_input(INPUT_POST, 'device_id',        FILTER_VALIDATE_INT);
+$fuelPctIn       = filter_input(INPUT_POST, 'fuel_percentage',  FILTER_VALIDATE_FLOAT);
+$gpsLat          = filter_input(INPUT_POST, 'gps_lat',          FILTER_VALIDATE_FLOAT);
+$gpsLng          = filter_input(INPUT_POST, 'gps_lng',          FILTER_VALIDATE_FLOAT);
+$reportedSpeed   = filter_input(INPUT_POST, 'gps_speed_kmh',    FILTER_VALIDATE_FLOAT);
+$clientTsIn      = filter_input(INPUT_POST, 'client_ts',        FILTER_VALIDATE_INT);
+$segmentDtSecIn  = filter_input(INPUT_POST, 'segment_dt_sec',   FILTER_VALIDATE_INT);
+$isAnchor        = (($_POST['is_anchor'] ?? '') === '1');
+$isArrival       = (($_POST['is_arrival'] ?? '') === '1');
 
 if (!$deviceId ||
     $gpsLat === null || $gpsLat === false ||
@@ -48,6 +55,8 @@ if ($gpsLat < -90 || $gpsLat > 90 || $gpsLng < -180 || $gpsLng > 180) {
 }
 
 try {
+    ensure_trip_segments_integrity($pdo);
+
     $check = $pdo->prepare("
         SELECT id, data_channel_id, data_read_key FROM devices
         WHERE id = ? AND owner_id = ? AND status = 'registered'
@@ -80,7 +89,7 @@ try {
         SELECT gps_lat, gps_lng, fuel_percentage, created_at
         FROM trip_segments
         WHERE device_id = ?
-        ORDER BY id DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT 1
     ");
     $prevStmt->execute([$deviceId]);
@@ -92,11 +101,12 @@ try {
 
     if ($prev) {
         $prevTs   = strtotime($prev['created_at']);
-        $nowTs    = time();
-        $gapSec   = $nowTs - $prevTs;
+        $nowTs    = ($clientTsIn && $clientTsIn <= time() && $clientTsIn >= (time() - 1800)) ? (int)$clientTsIn : time();
+        $gapSec   = max(0, $nowTs - $prevTs);
+        $reportedDtSec = ($segmentDtSecIn && $segmentDtSecIn > 0 && $segmentDtSecIn <= 1800) ? (int)$segmentDtSecIn : 0;
 
         // If > 30 minutes since last point, start a fresh trip anchor instead of jumping from old location
-        if ($gapSec > 1800) {
+        if ((time() - $prevTs) > 1800) {
             $prev = null;
         } else {
             $R    = 6371.0;
@@ -108,12 +118,14 @@ try {
             $c    = 2 * atan2(sqrt($a), sqrt(1-$a));
             $distanceKm = $R * $c;
 
-            $dtHours = max(0.0001, $gapSec / 3600.0);
+            // Use real elapsed segment duration when departure anchor and destination arrive back-to-back
+            $effectiveGapSec = max(1, $gapSec, $reportedDtSec);
+            $dtHours = $effectiveGapSec / 3600.0;
             $impliedSpeedKmh = $distanceKm / $dtHours;
         }
     }
 
-    // === GPS JUMP GUARD ===
+    // === GPS JUMP & WALKING GUARD ===
     if ($distanceKm !== null) {
         if ($distanceKm > MAX_SEGMENT_KM) {
             echo json_encode(['status' => 'skipped', 'reason' => 'segment_too_long']);
@@ -121,6 +133,10 @@ try {
         }
         if ($impliedSpeedKmh !== null && $impliedSpeedKmh > MAX_SPEED_KMH) {
             echo json_encode(['status' => 'skipped', 'reason' => 'implausible_speed']);
+            exit;
+        }
+        if (!$isAnchor && !$isArrival && $reportedSpeed !== null && $reportedSpeed !== false && $reportedSpeed < MIN_RIDING_SPEED_KMH) {
+            echo json_encode(['status' => 'skipped', 'reason' => 'walking_or_idle']);
             exit;
         }
     }
@@ -157,7 +173,7 @@ try {
                 SELECT distance_km, consumption_pct_per_km, created_at
                 FROM trip_segments
                 WHERE device_id = ?
-                ORDER BY id DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT 100
             ");
             $anchorStmt->execute([$deviceId]);
@@ -177,11 +193,20 @@ try {
         }
     }
 
+    // Preserve real departure timestamp when an offline/anchor point is queued slightly before arrival
+    $recordTs = time();
+    if ($clientTsIn && $clientTsIn <= time() && $clientTsIn >= (time() - 1800)) {
+        if (!$prev || $clientTsIn >= strtotime($prev['created_at'])) {
+            $recordTs = (int)$clientTsIn;
+        }
+    }
+    $recordCreatedAt = date('Y-m-d H:i:s', $recordTs);
+
     $insert = $pdo->prepare("
         INSERT INTO trip_segments
             (user_id, device_id, gps_lat, gps_lng,
-             fuel_percentage, distance_km, consumption_pct_per_km)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+             fuel_percentage, distance_km, consumption_pct_per_km, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ");
     $insert->execute([
         $userId,
@@ -191,6 +216,7 @@ try {
         $fuelPct,
         $distanceKm !== null ? round($distanceKm, 4) : null,
         $consumption !== null ? round($consumption, 4) : null,
+        $recordCreatedAt,
     ]);
 
     $newId = (int)$pdo->lastInsertId();
@@ -212,7 +238,7 @@ try {
                     FROM trip_segments
                     WHERE device_id = ? AND id != ?
                       AND distance_km IS NOT NULL
-                    ORDER BY id DESC LIMIT 40
+                    ORDER BY created_at DESC, id DESC LIMIT 40
                 ");
                 $histStmt->execute([$deviceId, $newId]);
                 $histRows = array_reverse($histStmt->fetchAll(PDO::FETCH_ASSOC));
@@ -235,7 +261,7 @@ try {
                     $prevH = $hr;
                 }
 
-                $curDtSec = max(1.0, (float)(time() - strtotime($prev['created_at'])));
+                $curDtSec = max(1.0, (float)($recordTs - strtotime($prev['created_at'])), (float)($reportedDtSec ?? 0));
                 $mlResp = ml_api_post('/detect/anomaly', [
                     'history' => $mlHistory,
                     'current' => [
@@ -268,7 +294,7 @@ try {
                           AND consumption_pct_per_km IS NOT NULL
                           AND distance_km >= 0.010
                           AND id != ?
-                        ORDER BY id DESC LIMIT 30
+                        ORDER BY created_at DESC, id DESC LIMIT 30
                     ) t
                 ");
                 $baseStmt->execute([$deviceId, $newId]);
@@ -315,6 +341,26 @@ try {
     }
     // ============================================================
 
+    // Auto-refresh Random Forest prediction when a real consumption drop is saved (throttled every 5 min)
+    $autoMlSummary = null;
+    if ($consumption !== null && ml_api_is_configured()) {
+        try {
+            $lastMlStmt = $pdo->prepare("
+                SELECT created_at FROM ml_predictions
+                WHERE user_id = ? AND device_id = ?
+                ORDER BY created_at DESC, id DESC LIMIT 1
+            ");
+            $lastMlStmt->execute([$userId, $deviceId]);
+            $lastMlAt = $lastMlStmt->fetchColumn();
+            $mlAgeSec = $lastMlAt ? (time() - strtotime((string)$lastMlAt)) : 9999;
+            if ($mlAgeSec >= 300) {
+                $autoMlSummary = ml_generate_and_save_prediction($pdo, $userId, $deviceRow, (float)$fuelPct, 5);
+            }
+        } catch (Throwable $mlErr) {
+            error_log('Auto ML prediction failed: ' . $mlErr->getMessage());
+        }
+    }
+
     // Rolling summary for the response
     $sumStmt = $pdo->prepare("
         SELECT
@@ -325,7 +371,7 @@ try {
             SELECT distance_km, consumption_pct_per_km
             FROM trip_segments
             WHERE device_id = ? AND distance_km IS NOT NULL
-            ORDER BY id DESC LIMIT 20
+            ORDER BY created_at DESC, id DESC LIMIT 20
         ) t
     ");
     $sumStmt->execute([$deviceId]);
